@@ -58,7 +58,9 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
             NVMTLPendingSurfaceWrite *write = writes[key];
             NVMTLCommandBuffer *writer = write ? write->buffer : nil;
             NVMTLTexture *backing = write ? write->texture : nil;
-            const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
+            NVMTLTexture *rb = backing ? (backing->_parent ? backing->_parent : backing) : nil;
+            NVMTLTexture *rt = t->_parent ? t->_parent : t;
+            const BOOL sameBacking = rb && (rb == rt || (rb->_vramOn && rt->_vramOn));
             if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
         }
         return NO;
@@ -216,8 +218,9 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         for (NVMTLSubmissionPart *part in cb->_parts) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces) {
-                if (!t->_surf || !t->_vramOn) continue;
-                const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
+                NVMTLTexture *r = t->_parent ? t->_parent : t;
+                if (!r->_surf || !r->_vramOn) continue;
+                const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf), plane = (uint32_t)r->_plane;
                 NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
                 if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
                 if (!done.intValue) [dirtied addObject:t];
@@ -401,6 +404,7 @@ static int nvmtl_skip_empty_on(void) {
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
     [_parts addObject:part];
     [_surfDirty removeAllObjects]; [_scratch removeAllObjects];
+    _surfInDoneCount = 0;
     // The repeated-setBytes cache points at ring chunks without owning them; the part now owns those chunks and frees
     // them when it completes, which can happen while this command buffer is still being encoded. A cache entry that
     // outlived its chunk was bound and retained again by the next identical setBytes, and the compute encoder's binding

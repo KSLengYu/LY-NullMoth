@@ -1180,6 +1180,7 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!r->_surf) return;
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
     [cb->_surfDirty addObject:r];
+    cb->_surfInDoneCount = 0;
 }
 // A texture a kernel writes through a storage binding although NVK cannot make it a storage image - an IOSurface in a
 // pitch-linear layout (ImageIO's RGBA16Unorm HDR / gain-map output), or a format NVK refuses linear storage for. The
@@ -1362,7 +1363,16 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
+    if (cb && r->_surf) {
+        void *rp = (__bridge void *)r;
+        for (uint8_t i = 0; i < cb->_surfInDoneCount; i++) {
+            if (cb->_surfInDone[i] == rp) return;
+        }
+    }
     [t nvmtlSurfaceIn];
+    if (cb && r->_surf && cb->_surfInDoneCount < 32) {
+        cb->_surfInDone[cb->_surfInDoneCount++] = (__bridge void *)r;
+    }
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1604,11 +1614,23 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
         return monitor;
     }
 }
-// NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
-static bool nvmtl_surfin_import(void) {
-    static int on = -1;
-    if (on < 0) { const char *u = getenv("NVMTL_SURFIN_UPLOAD"); on = !(u && !strcmp(u, "cpu")); }
-    return on;
+// NVMTL_SURFIN_UPLOAD=cpu: always copy with the CPU / async staging (nvmtl_vk_image_write)
+// NVMTL_SURFIN_UPLOAD=host: always import the surface's pages (nvmtl_vk_image_write_host)
+// unset (auto): apps use async staging for <=4 MB 2D surfaces; WindowServer uses async staging for <=1 MB 2D surfaces; larger use host import
+static int nvmtl_is_windowserver_obj(void) {
+    static int ws = -1;
+    if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
+    return ws;
+}
+static int nvmtl_surfin_import(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *u = getenv("NVMTL_SURFIN_UPLOAD");
+        if (u && !strcmp(u, "cpu")) mode = 0;
+        else if (u && !strcmp(u, "host")) mode = 2;
+        else mode = 1;
+    }
+    return mode;
 }
 // NVMTL_SURFOUT_READBACK=cpu: surface-out reads back through the staging buffer and a CPU copy (nvmtl_vk_image_read)
 // instead of the GPU writing the surface's own pages
@@ -1702,7 +1724,12 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (base && row && nvmtl_surfin_import()) {
+    const int surfinMode = nvmtl_surfin_import();
+    const size_t asyncCap = nvmtl_is_windowserver_obj() ? (1u << 20) : (4u << 20);
+    const BOOL preferAsync = (surfinMode == 1) && nvmtl_vk_async_surface_upload_on()
+        && r->_i.bw <= 1 && r->_i.bh <= 1 && (r->_i.layers ? r->_i.layers : 1) == 1
+        && (size_t)r->_i.h * row <= asyncCap;
+    if (base && row && surfinMode && !preferAsync) {
         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
         rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
@@ -3879,6 +3906,49 @@ static nvk_cmdbuf *nvmtl_hz_blit_open(NVMTLCommandBuffer *cb, id src, id dst) {
     NVMTLRenderPipelineState *p = _ps;
     if (p) [self setRenderPipelineState:p];
 }
+// Mesa NVK renders into an internal tiled shadow image whenever a Vulkan render pass mixes a
+// linear color attachment (IOSurface / buffer-backed texture) with any block-linear attachment
+// (additional color target or depth/stencil), copying shadow -> linear only at vkCmdEndRenderPass.
+// Neither LOAD_OP_CLEAR nor an in-pass vkCmdPipelineBarrier updates the linear IOSurface while
+// the pass is open, so fragment self-reads see stale linear memory (e.g. a recycled IOSurface).
+- (BOOL)nvmtlHasMixedLinearAttachments {
+    uint32_t ncol = 0;
+    BOOL hasLinear = NO;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        NVMTLTexture *t = _colTex[i];
+        if (!t) continue;
+        ncol++;
+        NVMTLTexture *root = t->_parent ? t->_parent : t;
+        while (root->_viewParent) root = root->_viewParent;
+        if (root->_parent) root = root->_parent;
+        if (t->_vramOn || t->_backBuf || root->_vramOn || root->_backBuf) hasLinear = YES;
+    }
+    return hasLinear && (ncol > 1 || _pass.ds != NULL);
+}
+- (BOOL)nvmtlNeedsLinearBarrierSplit {
+    return _begun && [self nvmtlHasMixedLinearAttachments];
+}
+- (void)nvmtlPreClearLinearMixedPass {
+    if (_begun || ![self nvmtlHasMixedLinearAttachments]) return;
+    BOOL cleared = NO;
+    for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+        NVMTLTexture *t = _colTex[i];
+        if (!t || (_pass.load & NVMTL_LOAD_COLOUR(i))) continue;
+        NVMTLTexture *root = t->_parent ? t->_parent : t;
+        while (root->_viewParent) root = root->_viewParent;
+        if (root->_parent) root = root->_parent;
+        if (!(t->_vramOn || t->_backBuf || root->_vramOn || root->_backBuf)) continue;
+        nvk_image *img = _pass.col[i];
+        if (!img || img->samples > 1 || _pass.col_level[i] || _pass.col_layer[i]) continue;
+        if (_pass.colfmt[i] && _pass.colfmt[i] != img->fmt) continue;
+        if (!nvmtl_vk_cmd_clear_image(&_cb->_c, img, _pass.clear[i])) {
+            _pass.load |= NVMTL_LOAD_COLOUR(i);
+            _load |= NVMTL_LOAD_COLOUR(i);
+            cleared = YES;
+        }
+    }
+    if (cleared) nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 // An indirect, patch or ICB draw, or a framebuffer-fetch pipeline: not checked by the model, so the pass is ordered by a
 // render pass's own dependencies from here on.
 - (void)nvmtlHzForceFull {
@@ -4438,6 +4508,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);
     if (!_begun) {
         if (_refused) return;
+        [self nvmtlPreClearLinearMixedPass];
         _cb->_c.hz_force_full = _hzFull; _cb->_c.hz_att_skip = _hzAttSkip;
         if (nvmtl_vk_cmd_begin_pass(&_cb->_c, &_pass, &p->_p)) {
             nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
@@ -5110,7 +5181,10 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { (void)st; nvmtl_use_heap(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)textureBarrier { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)textureBarrier {
+    if ([self nvmtlNeedsLinearBarrierSplit]) { [self nvmtlHzRestart:NO]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
@@ -5118,8 +5192,24 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    if ((scope & MTLBarrierScopeRenderTargets) && [self nvmtlNeedsLinearBarrierSplit]) { [self nvmtlHzRestart:NO]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    if ([self nvmtlNeedsLinearBarrierSplit]) {
+        for (NSUInteger k = 0; k < n; k++) {
+            id res = r[k];
+            for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+                if (_colTex[i] == res || (_colTex[i] && (_colTex[i]->_viewParent == res || _colTex[i]->_parent == res))) {
+                    [self nvmtlHzRestart:NO];
+                    return;
+                }
+            }
+        }
+    }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }

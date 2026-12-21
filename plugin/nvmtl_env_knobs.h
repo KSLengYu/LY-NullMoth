@@ -45,7 +45,10 @@ static inline int nvmtl_env_knob_always_kept(const char *kv)
     if (nvmtl_env_privileged()) return 0;
     return !strncmp(kv, "NVMTL_UNIFORM_CBUF=", 19)          /* the GL uniform path's per-process override */
         || !strncmp(kv, "NVMTL_UNIFORM_CBUF_STATS=", 25)    /* and its diagnostics */
-        || !strncmp(kv, "NVMTL_PRESENT_INLINE=", 21);       /* the switch that restores inline presents */
+        || !strncmp(kv, "NVMTL_PRESENT_INLINE=", 21)        /* the switch that restores inline presents */
+        || !strncmp(kv, "NVMTL_GPU=", 10)                   /* Hybrid per-process GPU routing override */
+        || !strncmp(kv, "NVMTL_PREFER_NVDEC=", 19)          /* Hybrid per-process decoder override */
+        || !strncmp(kv, "NVMTL_PREFER_NVENC=", 19);         /* Hybrid per-process encoder override */
 }
 
 /* The cached answer for this process: 1 when it set NVMTL_PROCESS_ENV=1. Besides keeping the knobs, a release plugin then

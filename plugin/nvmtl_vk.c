@@ -105,6 +105,13 @@ static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
 /* the vendor of the accelerator a Metal device was made on (0 if the port is neither of ours); the first one wins */
 /* registry entry id of the accelerator this process is bound to; 0 = not bound (the first accelerator is used) */
 uint64_t nvmtl_card_registry_id;
+uint16_t nvmtl_vk_probe_accelerator(mach_port_t accel)
+{
+    uint16_t v = 0;
+    if (accel && IOObjectConformsTo(accel, "NMXAccel")) { v = nvmtl_pci_vendor_of(accel); if (v != 0x1002 && v != 0x8086) v = 0; }
+    else if (accel && IOObjectConformsTo(accel, "NVAccel")) v = 0x10de;
+    return v;
+}
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
 {
     uint16_t v = 0;
@@ -2825,8 +2832,24 @@ static int nvmtl_gpu_headless(void)
     static int h = -1;
     /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
-    if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
+    if (h != 0) {
+        int v = 0, piped = 0, nx = 1;
+        size_t n = sizeof v, np = sizeof piped, nn = sizeof nx;
+        int has_pipe = sysctlbyname("debug.nvaccel_heads_piped", &piped, &np, NULL, 0) == 0 && piped > 0;
+        int nv_hl = !has_pipe && (sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v);
+        int xe_active = sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0;
+        const char *me = getprogname();
+        int is_ws = me && !strcmp(me, "WindowServer");
+        int cur = nv_hl || (xe_active && !is_ws);
+        if (cur != h) {
+            if (cur) nvlog("headless/dual-GPU sync (%s): IOSurfaces are copied out to system memory (nv_hl=%d piped=0x%x xe=%d ws=%d)",
+                           me ?: "?", nv_hl, piped, xe_active, is_ws);
+            else if (h > 0) nvlog("live display pipe active (%s): switching IOSurfaces to VRAM page-off (piped=0x%x)", me ?: "?", piped);
+        }
+        /* Latch permanently for non-WindowServer apps or once live display pipe is active */
+        if (!is_ws || cur == 0) h = cur;
+        else return cur;
+    }
     return h;
 }
 int nvmtl_vk_surface_share_on(void)
@@ -9240,20 +9263,31 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
 // the image, and the handle is finished before a readback, destroy or re-upload. Apps only: WindowServer's surfaces
 // keep the synchronous upload. NVMTL_ASYNC_SURFACE_UPLOAD=0 turns it off.
 static __thread int g_up_force_async;   // set by nvmtl_vk_image_write for one surface upload
+static int nvmtl_is_windowserver(void)
+{
+    static int ws = -1;
+    if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
+    return ws;
+}
 static int nvmtl_async_surface_upload(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD"), *me = getprogname();
-        on = e ? e[0] == '1' : !(me && !strcmp(me, "WindowServer"));
+        const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD");
+        on = !(e && e[0] == '0');
         nvlog("vk: async surface upload %s (NVMTL_ASYNC_SURFACE_UPLOAD=%s)", on ? "ON" : "OFF", e ? e : "unset");
     }
     return on;
 }
+int nvmtl_vk_async_surface_upload_on(void) { return nvmtl_async_surface_upload(); }
 int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
 {
     if (nvmtl_copy_into_multisample("image_write", img)) return -1;
-    if (nvmtl_async_surface_upload() && img->bw <= 1 && img->bh <= 1 && (img->layers ? img->layers : 1) == 1) {
+    const char *e = getenv("NVMTL_ASYNC_SURFACE_UPLOAD");
+    const int forcedOn = e && e[0] == '1';
+    const size_t asyncCap = (nvmtl_is_windowserver() && !forcedOn) ? (1u << 20) : SIZE_MAX;
+    const size_t surfBytes = (size_t)img->h * row_bytes;
+    if (nvmtl_async_surface_upload() && img->bw <= 1 && img->bh <= 1 && (img->layers ? img->layers : 1) == 1 && surfBytes <= asyncCap) {
         g_up_force_async = 1;
         const int rc = nvmtl_vk_image_write_region_level_layer(q, img, src, row_bytes, 0, 0, img->w, img->h, 0, 0);
         g_up_force_async = 0;
@@ -9515,8 +9549,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     uint8_t *dst = (uint8_t *)stageb->map;
     for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkAccessFlags toDstSrcAccess = (g_up_force_async && nvmtl_surfin_ordered_on())
+        ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0;
+    const VkPipelineStageFlags toDstSrcStage = (g_up_force_async && nvmtl_surfin_ordered_on())
+        ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, toDstSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT,
+           toDstSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,

@@ -95,6 +95,7 @@ int nvmtl_vk_init(void);
 static uint32_t nvmtl_gl_uniform_index(id function);
 static void nvmtl_gl_uniform_inherit(id function, id source);
 void nvmtl_gl_caps_enable(void);
+uint16_t nvmtl_vk_probe_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
 const char *nvmtl_vk_device_name(void);
@@ -581,6 +582,179 @@ static void nvmtl_nvdec_hevc_register(void)
 // themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
 // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
 // instead of the Vulkan device name.
+#include <mach-o/loader.h>
+#include <limits.h>
+static bool nvmtl_app_wants_dgpu(const char *me)
+{
+    if (!me || !*me) return false;
+    FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
+    if (!f) return false;
+    char line[256];
+    bool match = false;
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        size_t len = strlen(s);
+        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+        if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
+    }
+    fclose(f);
+    return match;
+}
+static bool nvmtl_main_binary_links_opengl(void)
+{
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64) return false;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
+            lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LAZY_LOAD_DYLIB) {
+            const struct dylib_command *dc = (const struct dylib_command *)lc;
+            if (dc->dylib.name.offset < dc->cmdsize) {
+                const char *name = (const char *)dc + dc->dylib.name.offset;
+                if (strstr(name, "OpenGL.framework") || strstr(name, "GLEngine") || strstr(name, "GLUT.framework"))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+static bool nvmtl_is_system_apple_binary(const char *me)
+{
+    if (me && !strcmp(me, "legacyScreenSaver")) return false;
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return false;
+    char real[PATH_MAX];
+    const char *p = realpath(exe, real) ? real : exe;
+    return !strncmp(p, "/System/", 8) || !strncmp(p, "/usr/libexec/", 13) || !strncmp(p, "/usr/sbin/", 10);
+}
+static bool nvmtl_fb_query_displays(const char *fbClass, bool *out_any_fb, bool *out_any_conn, bool *out_any_active)
+{
+    if (out_any_fb) *out_any_fb = false;
+    if (out_any_conn) *out_any_conn = false;
+    if (out_any_active) *out_any_active = false;
+    io_iterator_t fbit = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching(fbClass), &fbit) != KERN_SUCCESS)
+        return false;
+    bool any_fb = false, any_conn = false, any_active = false;
+    for (io_service_t fb; (fb = IOIteratorNext(fbit)); IOObjectRelease(fb)) {
+        any_fb = true;
+        io_iterator_t cit = IO_OBJECT_NULL;
+        if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &cit) == KERN_SUCCESS) {
+            for (io_object_t conn; (conn = IOIteratorNext(cit)); IOObjectRelease(conn)) {
+                if (!IOObjectConformsTo(conn, "IODisplayConnect")) continue;
+                any_conn = true;
+                io_iterator_t dit = IO_OBJECT_NULL;
+                if (IORegistryEntryGetChildIterator((io_registry_entry_t)conn, kIOServicePlane, &dit) == KERN_SUCCESS) {
+                    for (io_object_t disp; (disp = IOIteratorNext(dit)); IOObjectRelease(disp)) {
+                        if (IOObjectConformsTo(disp, "IODisplay")) any_active = true;
+                    }
+                    IOObjectRelease(dit);
+                }
+            }
+            IOObjectRelease(cit);
+        }
+    }
+    IOObjectRelease(fbit);
+    if (out_any_fb) *out_any_fb = any_fb;
+    if (out_any_conn) *out_any_conn = any_conn;
+    if (out_any_active) *out_any_active = any_active;
+    return any_active;
+}
+static bool nvmtl_nv_has_display(void)
+{
+    bool any_fb = false, any_conn = false, any_active = false;
+    nvmtl_fb_query_displays("NVRMNVDAFramebuffer", &any_fb, &any_conn, &any_active);
+    if (any_active) return true;
+    const char *me = getprogname();
+    if (any_conn) return (me && !strcmp(me, "WindowServer"));
+    if (any_fb) return false;
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRMDisplay"), &it) == KERN_SUCCESS) {
+        bool online = false;
+        for (io_service_t nub; (nub = IOIteratorNext(it)); IOObjectRelease(nub)) {
+            CFTypeRef cd = IORegistryEntryCreateCFProperty(nub, CFSTR("connected-displays"), kCFAllocatorDefault, 0);
+            if (cd) {
+                int mask = 0;
+                if (CFGetTypeID(cd) == CFNumberGetTypeID())
+                    CFNumberGetValue((CFNumberRef)cd, kCFNumberIntType, &mask);
+                CFRelease(cd);
+                if (mask != 0) { online = true; IOObjectRelease(nub); break; }
+            }
+        }
+        IOObjectRelease(it);
+        if (online) return true;
+    }
+    return false;
+}
+static bool nvmtl_has_nvaccel(void)
+{
+    io_service_t nva = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"));
+    if (nva) { IOObjectRelease(nva); return true; }
+    return false;
+}
+static bool nvmtl_hybrid_state(bool *out_nv_headless)
+{
+    io_service_t nmx = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NMXAccel"));
+    io_service_t xfb = nmx ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("XeGfxIntelFramebuffer")) : IO_OBJECT_NULL;
+    io_service_t nva = xfb ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel")) : IO_OBJECT_NULL;
+    const bool dual = (nmx != IO_OBJECT_NULL && xfb != IO_OBJECT_NULL && nva != IO_OBJECT_NULL);
+    if (nva) IOObjectRelease(nva);
+    if (xfb) IOObjectRelease(xfb);
+    if (nmx) IOObjectRelease(nmx);
+    if (dual && out_nv_headless) *out_nv_headless = !nvmtl_nv_has_display();
+    return dual;
+}
+static bool nvmtl_gpu_env_allows(uint16_t vendor)
+{
+    const char *g = getenv("NVMTL_GPU");
+    if (g && *g) {
+        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
+            return vendor == 0x10de;
+        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
+            return vendor == 0x8086;
+        if (!strcasecmp(g, "all") || !strcasecmp(g, "both"))
+            return true;
+        return true;
+    }
+    const char *me = getprogname();
+    if (!me || !strcmp(me, "WindowServer")) return true;
+    bool nv_headless = false;
+    if (!nvmtl_hybrid_state(&nv_headless)) return true;
+    const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
+    const bool uses_gl = nvmtl_main_binary_links_opengl();
+    if (nvmtl_is_system_apple_binary(me) && !uses_gl) {
+        if (wants_dgpu && nv_headless && !strcmp(me, "avconferenced") &&
+            access("/Library/XeGfx/desktop/rtd3-on", F_OK) == 0 &&
+            access("/tmp/xegfx-sidecar-on", F_OK) != 0) {
+            return vendor == 0x8086;
+        }
+        return wants_dgpu ? (vendor == 0x10de) : (vendor == 0x8086);
+    }
+    if (!nv_headless)
+        return true;
+    if (wants_dgpu)
+        return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
+    return vendor == 0x8086;
+}
+static bool nvmtl_prefer_dgpu_video(const char *me)
+{
+    const char *force_xe = getenv("SIDECARFIX_FORCE_XE");
+    if (force_xe && !strcmp(force_xe, "1")) return false;
+    const char *g = getenv("NVMTL_GPU");
+    if (g && *g) {
+        if (!strcasecmp(g, "intel") || !strcasecmp(g, "xe") || !strcasecmp(g, "8086") || !strcasecmp(g, "igpu"))
+            return false;
+        if (!strcasecmp(g, "nvidia") || !strcasecmp(g, "nv") || !strcasecmp(g, "10de") || !strcasecmp(g, "dgpu"))
+            return true;
+    }
+    if (!nvmtl_has_nvaccel()) return false;
+    return nvmtl_app_wants_dgpu(me);
+}
+
 static void nvmtl_nvdec_hevc_register(void);
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
@@ -588,6 +762,10 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
     if (!nvmtl_is_decode_service(me)) return;
     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
     if (getenv("NVMTL_NO_NVDEC")) return;
+    if (nvmtl_hybrid_state(NULL) && !nvmtl_prefer_dgpu_video(me) && !getenv("NVMTL_PREFER_NVDEC")) {
+        nvlog("nvdec: Hybrid iGPU mode active in %s; skipping NVIDIA decode probe (keeping dGPU in RTD3)", me);
+        return;
+    }
     // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
     // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -782,9 +960,19 @@ static bool nvmtl_process_is_allowed(void)
     // on the GPU that owns the display, as on Apple's two-GPU Macs. The list below cannot express this: "*" matches
     // WindowServer before its "!WindowServer" line is reached.
     { int hv = 0; size_t hn = sizeof hv;
-      if (!strcmp(me, "WindowServer") && (nvmtl_vk_vendor() != 0x10de ||
-                                          (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv))) {
-          nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+      if (!strcmp(me, "WindowServer")) {
+          if (access("/Library/GPUBundles/nvmtl-ws-off", F_OK) == 0) {
+              nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off"); return false;
+          }
+          if (nvmtl_hybrid_state(NULL)) {
+              if (!nvmtl_nv_has_display()) {
+                  nvlog("  headless/unplugged NVIDIA GPU: no live external display for WindowServer"); return false;
+              }
+          } else if (nvmtl_vk_vendor() != 0x10de ||
+                     (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv)) {
+              nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false;
+          }
+      } }
     if (getenv("NVMTL_ENABLE")) return true;
     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
     FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
@@ -811,6 +999,7 @@ static bool nvmtl_process_is_allowed(void)
     // refusal and could not tell an empty or replaced list from a deny rule
     else nvlog("  no rule in nvmtl-allow.txt matches %s: no device (the list was read; it needs a '*' or '%s' line)", me, me);
     if (ok && !nvmtl_gpu_policy_allows(me)) return false;
+    if (ok && !nvmtl_gpu_env_allows(0x10de)) return false;
     return ok;
 }
 
@@ -846,6 +1035,90 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
     if (!said++) nvlog("working set: answered %lld MB instead of %llu MB while ray tracing is available (NVMTL_WS_RT_GATE_MB)", floor_mb, (unsigned long long)(ws >> 20));
     return (uint64_t)floor_mb << 20;
 }
+static id (*g_nvmtl_orig_weakDevice)(id, SEL) = NULL;
+static id g_nvmtl_ws_hotplug_dev = nil;
+static int g_nvmtl_ws_hotplug_busy = 0;
+
+static id nvmtl_ws_weakDevice(id self, SEL _cmd)
+{
+    id dev = g_nvmtl_orig_weakDevice(self, _cmd);
+    if (dev) return dev;
+    if (g_nvmtl_ws_hotplug_busy) return nil;
+    if (!nvmtl_gpu_env_allows(0x10de) || !nvmtl_process_is_allowed()) return nil;
+    Class instCls = object_getClass(self);
+    Ivar clsIv = instCls ? class_getInstanceVariable(instCls, "_deviceClass") : NULL;
+    if (!clsIv) return nil;
+    const uint8_t *raw = (const uint8_t *)(__bridge const void *)self;
+    Class srvCls = Nil;
+    memcpy(&srvCls, raw + ivar_getOffset(clsIv), sizeof(Class));
+    Class targetCls = [NVMTLDevice class];
+    if (srvCls != targetCls) return nil;
+    uint32_t port = ((uint32_t (*)(id, SEL))objc_msgSend)(self, sel_registerName("acceleratorPort"));
+    if (!port) return nil;
+    g_nvmtl_ws_hotplug_busy = 1;
+    nvlog("WindowServer hotplug: lazily instantiating NVMTLDevice on acceleratorPort=%u", port);
+    id created = ((id (*)(id, SEL, uint32_t))objc_msgSend)([targetCls alloc], sel_registerName("initWithAcceleratorPort:"), port);
+    if (created) {
+        g_nvmtl_ws_hotplug_dev = created;
+        Ivar weakIv = class_getInstanceVariable(instCls, "_weakDevice");
+        if (weakIv) {
+            id __weak *weakSlot = (id __weak *)(void *)((uint8_t *)(__bridge void *)self + ivar_getOffset(weakIv));
+            *weakSlot = created;
+        }
+        SEL setSvc = sel_registerName("_setAcceleratorService:");
+        if ([created respondsToSelector:setSvc])
+            ((void (*)(id, SEL, id))objc_msgSend)(created, setSvc, self);
+        typedef void (*mtl_add_device_fn)(id);
+        mtl_add_device_fn addDevice = (mtl_add_device_fn)dlsym(RTLD_DEFAULT, "MTLAddDevice");
+        if (addDevice) {
+            addDevice(created);
+            nvlog("WindowServer hotplug: registered NVMTLDevice via MTLAddDevice");
+        } else {
+            nvlog("WindowServer hotplug: MTLAddDevice symbol MISSING");
+        }
+    }
+    g_nvmtl_ws_hotplug_busy = 0;
+    return created;
+}
+
+static void nvmtl_install_ws_hotplug_hook(void)
+{
+    const char *me = getprogname();
+    if (!me || strcmp(me, "WindowServer") != 0) return;
+    Class srvCls = objc_getClass("MTLIOAccelService");
+    if (!srvCls || g_nvmtl_orig_weakDevice) return;
+    Method m = class_getInstanceMethod(srvCls, sel_registerName("weakDevice"));
+    if (!m) return;
+    g_nvmtl_orig_weakDevice = (id (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)nvmtl_ws_weakDevice);
+    nvlog("WindowServer hotplug: installed MTLIOAccelService lazy NVMTLDevice hook");
+}
+
+static io_connect_t nvmtl_hold_dgpu_awake_for_init(void)
+{
+    int st = 0; size_t sz = sizeof(st);
+    if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) != 0 || st == 0)
+        return IO_OBJECT_NULL;
+    io_service_t nvr = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVRM"));
+    if (!nvr) return IO_OBJECT_NULL;
+    io_connect_t conn = IO_OBJECT_NULL;
+    if (IOServiceOpen(nvr, mach_task_self(), 0, &conn) == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+        nvlog("  RTD3: waking RTX 5070 from 0W D3cold before NVK init in %s...", getprogname());
+        for (int i = 0; i < 60; i++) {
+            usleep(50000);
+            sz = sizeof(st);
+            if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) == 0 && st == 0) {
+                usleep(180000); /* allow NVRM::gpuResume() after _ON completes */
+                break;
+            }
+        }
+    } else {
+        conn = IO_OBJECT_NULL;
+    }
+    IOObjectRelease(nvr);
+    return conn;
+}
+
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
 + (void)load {
@@ -853,6 +1126,14 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
     nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
           nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
+    nvmtl_install_ws_hotplug_hook();
+}
++ (instancetype)allocWithZone:(struct _NSZone *)zone {
+    if (nvmtl_has_nvaccel() && (!nvmtl_gpu_env_allows(0x10de) || !nvmtl_process_is_allowed())) {
+        nvlog("+[NVMTLDevice allocWithZone:] rejected vendor 10de in %s before allocation", getprogname());
+        return nil;
+    }
+    return [super allocWithZone:zone];
 }
 /* nvmultigpu=1 (boot argument, or NVMTL_MULTIGPU=1 in the conf): more than one NVIDIA card is accelerated. Off, every function
    below answers "yes, use this accelerator" and the plugin behaves as it always did. */
@@ -1001,6 +1282,17 @@ static id nvmtl_refuse_before_init(id obj)
 #endif
     }
     if (!nvmtl_card_wanted(port)) return nvmtl_refuse_before_init(self);   // nvmultigpu=1 only: this process drives another card
+    {
+        uint16_t probed = nvmtl_vk_probe_accelerator(port);
+        if (probed == 0x8086) {
+            nvlog("  NVMTLDriver skips Intel vendor 8086 (served by XeMTLDriver)");
+            return nvmtl_refuse_before_init(self);
+        }
+        if (probed && !nvmtl_gpu_env_allows(probed)) {
+            nvlog("  NVMTL_GPU=%s skipped vendor %04x", getenv("NVMTL_GPU") ?: "hybrid", probed);
+            return nvmtl_refuse_before_init(self);
+        }
+    }
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
@@ -1014,7 +1306,11 @@ static id nvmtl_refuse_before_init(id obj)
     gNVMTLMainDevice = self;
     nvmtl_install_hw_resource_pools(self);
     [self nvmtlProbeGPUPass];
-    if (nvmtl_vk_init()) {
+    io_connect_t rtd3WakeConn = (nvmtl_vk_vendor() == 0x10de) ? nvmtl_hold_dgpu_awake_for_init() : IO_OBJECT_NULL;
+    int vkErr = nvmtl_vk_init();
+    if (rtd3WakeConn != IO_OBJECT_NULL) IOServiceClose(rtd3WakeConn);
+    if (vkErr) {
+        if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
         return nil;
     }
@@ -1478,7 +1774,10 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
-static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
+static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) {
+    static CFStringRef const k[4] = { CFSTR("NVMTLVramAt:p0"), CFSTR("NVMTLVramAt:p1"), CFSTR("NVMTLVramAt:p2"), CFSTR("NVMTLVramAt:p3") };
+    return plane < 4 ? (CFStringRef)CFRetain(k[plane]) : CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
@@ -1517,7 +1816,10 @@ typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint
 #define NVMTL_BUSY_WAIT_NS  (10ull * 1000 * 1000)
 #define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
 #define NVMTL_BUSY_POLL_US 100
-static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }
+static CFStringRef nvmtl_busy_key(NSUInteger plane) {
+    static CFStringRef const k[4] = { CFSTR("NVMTLBusyAt:p0"), CFSTR("NVMTLBusyAt:p1"), CFSTR("NVMTLBusyAt:p2"), CFSTR("NVMTLBusyAt:p3") };
+    return plane < 4 ? (CFStringRef)CFRetain(k[plane]) : CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
 {
     CFStringRef k = nvmtl_busy_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
@@ -1699,27 +2001,156 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     return usage;
 }
 
+// Bounded, idle-expiring strong pin for IOSurface backing textures (both private and shared _vramOn).
+// CoreAnimation / WindowServer re-wraps the same swapchain IOSurfaces every frame; pinning keeps the
+// backing's IOSurface retained (so its ID cannot be reused) and avoids per-frame RM import + VkImage
+// + IOSurfaceCopyValue rebuilds. Evicted backings are returned to the caller and released outside @synchronized(self).
+#define NVMTL_SURFPIN_CAP 64
+#define NVMTL_SURFPIN_SEEN_CAP 64
+static NVMTLTexture *g_sp_tex[NVMTL_SURFPIN_CAP];
+static size_t g_sp_bytes[NVMTL_SURFPIN_CAP];
+static uint64_t g_sp_ts[NVMTL_SURFPIN_CAP];
+static NSUInteger g_sp_count;
+static size_t g_sp_total_bytes;
+static uint32_t g_sp_seen[NVMTL_SURFPIN_SEEN_CAP];
+static NSUInteger g_sp_seen_pos;
+
+static int nvmtl_surfpin_seen_twice(uint32_t sid) {
+    if (!sid) return 0;
+    for (NSUInteger i = 0; i < NVMTL_SURFPIN_SEEN_CAP; i++) {
+        if (g_sp_seen[i] == sid) return 1;
+    }
+    g_sp_seen[g_sp_seen_pos] = sid;
+    g_sp_seen_pos = (g_sp_seen_pos + 1) & (NVMTL_SURFPIN_SEEN_CAP - 1);
+    return 0;
+}
+
+static int nvmtl_surfpin_on(void) {
+    static int envOn = -1;
+    if (envOn < 0) {
+        const char *e = getenv("NVMTL_SURFPIN");
+        const char *me = getprogname();
+        const int isWS = me && !strcmp(me, "WindowServer");
+        envOn = e ? (e[0] == '1') : isWS;
+        nvlog("surface pin %s (NVMTL_SURFPIN=%s, proc=%s)", envOn ? "on" : "off", e ?: "unset", me ?: "?");
+    }
+    if (!envOn) return 0;
+    static _Atomic uint64_t chk;
+    static _Atomic int fileOn = 1;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load(&chk);
+    if (now - last > 1000000000ull && atomic_compare_exchange_strong(&chk, &(uint64_t){last}, now))
+        atomic_store(&fileOn, access("/Library/GPUBundles/nosurfpin", F_OK) != 0);
+    return atomic_load(&fileOn);
+}
+static NSUInteger nvmtl_surfpin_max_slots(void) {
+    static NSUInteger v; static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        uint64_t n = nvmtl_ic_env_u64("NVMTL_SURFPIN_MAX", NVMTL_SURFPIN_CAP);
+        if (n < 1) n = 1;
+        if (n > NVMTL_SURFPIN_CAP) n = NVMTL_SURFPIN_CAP;
+        v = (NSUInteger)n;
+    });
+    return v;
+}
+static size_t nvmtl_surfpin_max_bytes(void) {
+    static size_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURFPIN_MB", 256) << 20); });
+    return v;
+}
+static uint64_t nvmtl_surfpin_idle_ns(void) {
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURFPIN_IDLE_MS", 2000) * 1000000ull; });
+    return v;
+}
+static void nvmtl_surfpin_remove_at(NSUInteger idx, NSMutableArray * __strong *evicted) {
+    NVMTLTexture *old = g_sp_tex[idx];
+    if (old && evicted) {
+        if (!*evicted) *evicted = [NSMutableArray new];
+        [*evicted addObject:old];
+    }
+    g_sp_total_bytes -= g_sp_bytes[idx];
+    for (NSUInteger j = idx + 1; j < g_sp_count; j++) {
+        g_sp_tex[j - 1] = g_sp_tex[j];
+        g_sp_bytes[j - 1] = g_sp_bytes[j];
+        g_sp_ts[j - 1] = g_sp_ts[j];
+    }
+    g_sp_count--;
+    g_sp_tex[g_sp_count] = nil;
+    g_sp_bytes[g_sp_count] = 0;
+    g_sp_ts[g_sp_count] = 0;
+}
+static void nvmtl_surfpin_sweep(uint64_t now, NVMTLTexture *keep, NSMutableArray * __strong *evicted) {
+    if (!nvmtl_surfpin_on()) {
+        while (g_sp_count > 0) nvmtl_surfpin_remove_at(0, evicted);
+        return;
+    }
+    const uint64_t idle = nvmtl_surfpin_idle_ns();
+    for (NSUInteger i = 0; i < g_sp_count; ) {
+        if (g_sp_tex[i] != keep && now >= g_sp_ts[i] && now - g_sp_ts[i] > idle)
+            nvmtl_surfpin_remove_at(i, evicted);
+        else
+            i++;
+    }
+}
+static void nvmtl_surfpin_touch(NVMTLTexture *t, NSMutableArray * __strong *evicted) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    nvmtl_surfpin_sweep(now, t, evicted);
+    if (!t || !t->_surf || !nvmtl_surfpin_on()) return;
+    for (NSUInteger i = 0; i < g_sp_count; i++) {
+        if (g_sp_tex[i] == t) {
+            const size_t b = g_sp_bytes[i];
+            for (NSUInteger j = i + 1; j < g_sp_count; j++) {
+                g_sp_tex[j - 1] = g_sp_tex[j];
+                g_sp_bytes[j - 1] = g_sp_bytes[j];
+                g_sp_ts[j - 1] = g_sp_ts[j];
+            }
+            g_sp_tex[g_sp_count - 1] = t;
+            g_sp_bytes[g_sp_count - 1] = b;
+            g_sp_ts[g_sp_count - 1] = now;
+            return;
+        }
+    }
+    const size_t bytes = IOSurfaceGetAllocSize(t->_surf);
+    const size_t maxBytes = nvmtl_surfpin_max_bytes();
+    const NSUInteger maxSlots = nvmtl_surfpin_max_slots();
+    if (!bytes || bytes > maxBytes) return;
+    while (g_sp_count > 0 && (g_sp_count >= maxSlots || g_sp_total_bytes + bytes > maxBytes))
+        nvmtl_surfpin_remove_at(0, evicted);
+    g_sp_tex[g_sp_count] = t;
+    g_sp_bytes[g_sp_count] = bytes;
+    g_sp_ts[g_sp_count] = now;
+    g_sp_count++;
+    g_sp_total_bytes += bytes;
+    static unsigned n;
+    if (n++ < 8 || n % 2000 == 0)
+        nvlog("surface pin: %lu backings held, %zu MB", (unsigned long)g_sp_count, g_sp_total_bytes >> 20);
+}
+
 static char nvmtl_surface_cache_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
+    NSMutableArray *evicted = nil;
+    id<MTLTexture> res;
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
             objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-        return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
+        res = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache evicted:&evicted];
     }
+    evicted = nil;
+    return res;
 }
-- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
+- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache evicted:(NSMutableArray * __strong *)evicted {
     if (nvmtl_vk_init()) return nil;
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
     if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
-    NVMTLTexture *t = [NVMTLTexture new];
-    t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)NVMTL_SINCE(10.15, NSUInteger, d.hazardTrackingMode, 0) << MTLResourceHazardTrackingModeShift)
+    const MTLResourceOptions ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)NVMTL_SINCE(10.15, NSUInteger, d.hazardTrackingMode, 0) << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
-    t->_fbo = nvmtl_desc_fbo(d);
-    t->_fmt = d.pixelFormat;
+    const BOOL fbo = nvmtl_desc_fbo(d);
     if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) {   // a video frame: decoded on use, never cached or written back
         if (!surf || w != IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) || h != IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane)) { nvlog("4:2:2 texture over an IOSurface plane: size mismatch or no surface - nil"); return nil; }
+        NVMTLTexture *t = [NVMTLTexture new];
+        t->_ropt = ropt; t->_fbo = fbo; t->_fmt = d.pixelFormat;
         id<MTLTexture> made = nvmtl_make_y422_texture(d, t);
         if (made) { t->_y422Surf = (IOSurfaceRef)CFRetain(surf); t->_y422Plane = plane; }
         return made;
@@ -1727,20 +2158,42 @@ static char nvmtl_surface_cache_key;
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
+    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(ropt), @(fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
-    // Failed BAR imports use a private image. Repeated wrappers of the same
-    // surface must share that image, just as successful family imports do,
-    // whether a wrapper reads it or writes it (the image is made writable).
-    // Weak entries do not pin the image after the application's last wrapper.
-    if (backing && !backing->_vramOn) {
+    // Reuse both private and shared _vramOn backings while pinned or live.
+    if (backing && (!backing->_vramOn || !wantStex || backing->_stex)) {
+        nvmtl_surfpin_touch(backing, evicted);
+        if (backing->_fmt == d.pixelFormat && backing->_i.mips <= 1 && !backing->_rbSwap && backing->_i.mtl_type == 2 && backing->_i.layers <= 1) {
+            NVMTLTexture *alias = [NVMTLTexture new];
+            __atomic_store_n(&backing->_nviews, 1, __ATOMIC_RELEASE);
+            alias->_parent = backing;
+            alias->_q = backing->_q;
+            alias->_fmt = d.pixelFormat;
+            alias->_surf = backing->_surf;
+            alias->_plane = backing->_plane;
+            alias->_mips = backing->_i.mips ? backing->_i.mips : 1;
+            alias->_viewParent = nil;
+            alias->_relativeLevel = 0;
+            alias->_viewType = (uint32_t)MTLTextureType2D;
+            alias->_viewSlices = 1;
+            alias->_baseSlice = 0;
+            alias->_baseLevel = 0;
+            alias->_stex = backing->_stex;
+            alias->_usage = nvmtl_surface_usage(d.usage, fbo, alias->_stex);
+            alias->_ropt = ropt;
+            alias->_fbo = fbo;
+            nvmtl_texture_desc_swizzle(alias, d);
+            return alias;
+        }
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
-            alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
+            alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, fbo, alias->_stex); alias->_ropt = ropt; alias->_fbo = fbo;
             nvmtl_texture_desc_swizzle(alias, d);
             return alias;
         }
     }
+    NVMTLTexture *t = [NVMTLTexture new];
+    t->_ropt = ropt; t->_fbo = fbo; t->_fmt = d.pixelFormat;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
@@ -1750,7 +2203,10 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) [cache setObject:t forKey:key];
+    if (key) {
+        [cache setObject:t forKey:key];
+        if (surf && nvmtl_surfpin_seen_twice((uint32_t)IOSurfaceGetID(surf))) nvmtl_surfpin_touch(t, evicted);
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }
