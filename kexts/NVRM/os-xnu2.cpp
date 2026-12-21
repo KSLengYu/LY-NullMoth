@@ -1545,10 +1545,84 @@ static bool nv_xnu_acpi_backlight_on(void)
     return on == 1;
 }
 
+extern "C" NvBool nv_xnu_mux_armed(void)
+{
+    static int armed = -1;
+    if (armed < 0) {
+        char v[16] = {};
+        armed = (PE_parse_boot_argn("nvrmmux", v, sizeof(v)) && strcmp(v, "arm") == 0) ? 1 : 0;
+        if (armed)
+            kprintf("NVRM-xnu: nvrmmux=arm enabled (active MUX ops armed)\n");
+    }
+    return armed == 1 ? NV_TRUE : NV_FALSE;
+}
+
+extern "C" NvU32 nv_xnu_mux_probe_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        int v = 0;
+        if (PE_parse_boot_argn("nvrmmuxprobe", &v, sizeof(v)) && (v == 1 || v == 2))
+            level = v;
+        else if (nv_xnu_mux_armed())
+            level = 1;
+        else
+            level = 0;
+        if (level > 0)
+            kprintf("NVRM-xnu: mux-probe enabled (level=%d, %s)\n",
+                    level, nv_xnu_mux_armed() ? "ARMED" : "read-only");
+    }
+    return (NvU32)level;
+}
+
+static volatile NvU32 nv_xnu_cached_dod0 = 0;
+extern "C" NvU32 nv_xnu_acpi_edp_id(void)
+{
+    return nv_xnu_cached_dod0;
+}
+
+static bool nv_xnu_acpi_may_sleep(void);
+
+static IOACPIPlatformDevice *nv_xnu_find_acpi_display_child(IOACPIPlatformDevice *gpuAcpi,
+                                                            NvU32 targetAcpiId,
+                                                            bool allowFallbackPanel)
+{
+    if (!gpuAcpi) return NULL;
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    OSIterator *it = plane ? gpuAcpi->getChildIterator(plane) : NULL;
+    if (!it) return NULL;
+    IOACPIPlatformDevice *fallback = NULL;
+    while (OSObject *obj = it->getNextObject()) {
+        IOACPIPlatformDevice *child = OSDynamicCast(IOACPIPlatformDevice, obj);
+        if (!child) continue;
+        UInt64 adr = 0;
+        bool haveAdr = (child->evaluateInteger("_ADR", &adr) == kIOReturnSuccess);
+        if (targetAcpiId != 0 && haveAdr && (NvU32)adr == targetAcpiId) {
+            child->retain();
+            OSSafeReleaseNULL(fallback);
+            it->release();
+            return child;
+        }
+        if (allowFallbackPanel && !fallback) {
+            const UInt32 low = (UInt32)(adr & 0xFFFFull);
+            const char *cname = child->getName(plane);
+            const bool isPanelAdr = haveAdr && (low == 0xA450u || low == 0xA420u ||
+                                                low == 0x0110u || low == 0x0118u || low == 0x0400u);
+            const bool isEdpName = (cname && strcmp(cname, "EDP1") == 0);
+            if (isPanelAdr || isEdpName) {
+                fallback = child;
+                fallback->retain();
+            }
+        }
+    }
+    it->release();
+    return fallback;
+}
+
 NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOutData, NvU32 *pSize)
 {
     TRC;
-    if (!nv_xnu_acpi_backlight_on()) return NV_ERR_NOT_SUPPORTED;
+    if (!nv_xnu_acpi_backlight_on() && nv_xnu_mux_probe_level() == 0) return NV_ERR_NOT_SUPPORTED;
     IOACPIPlatformDevice *acpi = nv_xnu_gpu_acpi(nv);
     if (!acpi || !pOutData || !pSize) return NV_ERR_INVALID_ARGUMENT;
     NvU32 count = *pSize / sizeof(NvU32);
@@ -1563,9 +1637,125 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOutData, NvU32 
             if (!n) { st = NV_ERR_GENERIC; break; }
             pOutData[i] = n->unsigned32BitValue(); *pSize += sizeof(NvU32);
         }
+        if (st == NV_OK && dod->getCount() > 0)
+            nv_xnu_cached_dod0 = pOutData[0];
     }
-    kprintf("NVRM-xnu: _DOD -> 0x%x, %u display id(s)\n", st, dod ? dod->getCount() : 0);
+    kprintf("NVRM-xnu: _DOD -> 0x%x, %u display id(s), _DOD[0]=0x%x\n",
+            st, dod ? dod->getCount() : 0, (unsigned)nv_xnu_cached_dod0);
     OSSafeReleaseNULL(o);
+    return st;
+}
+
+NV_STATUS NV_API_CALL nv_acpi_mux_method(nv_state_t *nv, NvU32 *pInOut, NvU32 muxAcpiId, const char *pMethodName)
+{
+    TRC;
+    if (nv_xnu_mux_probe_level() == 0) return NV_ERR_NOT_SUPPORTED;
+    if (!nv || !pInOut || !pMethodName) return NV_ERR_INVALID_ARGUMENT;
+    if (!nv_xnu_acpi_may_sleep()) return NV_ERR_NOT_SUPPORTED;
+    if (strcmp(pMethodName, "MXDS") != 0 &&
+        strcmp(pMethodName, "MXDM") != 0 &&
+        strcmp(pMethodName, "MXID") != 0 &&
+        strcmp(pMethodName, "LRST") != 0)
+        return NV_ERR_NOT_SUPPORTED;
+    const NvU32 inVal = *pInOut;
+    if (inVal != 0) {
+        const bool isBiosMode = (strcmp(pMethodName, "MXDM") == 0);
+        if (isBiosMode || !nv_xnu_mux_armed()) {
+            kprintf("NVRM-xnu: mux-probe REFUSED non-zero %s(id=0x%x, in=0x%x)\n",
+                    pMethodName, muxAcpiId, inVal);
+            return NV_ERR_NOT_SUPPORTED;
+        }
+    }
+    IOACPIPlatformDevice *gpuAcpi = nv_xnu_gpu_acpi(nv);
+    if (!gpuAcpi) return NV_ERR_GENERIC;
+    IOACPIPlatformDevice *child = nv_xnu_find_acpi_display_child(gpuAcpi, muxAcpiId, false);
+    if (!child) {
+        kprintf("NVRM-xnu: mux-probe ACPI %s(id=0x%x) child not found\n", pMethodName, muxAcpiId);
+        return NV_ERR_GENERIC;
+    }
+    OSObject *arg = OSNumber::withNumber(inVal, 32);
+    OSObject *outObj = NULL;
+    IOReturn r = arg ? child->evaluateObject(pMethodName, &outObj, &arg, 1) : kIOReturnNoMemory;
+    NV_STATUS st = NV_ERR_GENERIC;
+    if (r == kIOReturnSuccess) {
+        OSNumber *n = OSDynamicCast(OSNumber, outObj);
+        if (n) {
+            *pInOut = n->unsigned32BitValue();
+            st = NV_OK;
+        }
+    }
+    kprintf("NVRM-xnu: mux-probe ACPI %s(id=0x%x, in=0x%x) -> 0x%x (st=0x%x, ioret=0x%x)\n",
+            pMethodName, muxAcpiId, inVal, *pInOut, st, r);
+    OSSafeReleaseNULL(outObj);
+    OSSafeReleaseNULL(arg);
+    child->release();
+    return st;
+}
+
+extern "C" NvU32 nv_xnu_mux_owner_live(nv_state_t *nv)
+{
+    if (!nv || !nv_xnu_mux_armed() || !nv_xnu_acpi_may_sleep()) return 0u;
+    IOACPIPlatformDevice *gpuAcpi = nv_xnu_gpu_acpi(nv);
+    if (!gpuAcpi) return 0u;
+    IOACPIPlatformDevice *child = nv_xnu_find_acpi_display_child(gpuAcpi, nv_xnu_cached_dod0, true);
+    if (!child) return 0u;
+    OSObject *arg = OSNumber::withNumber((UInt64)0, 32);
+    OSObject *outObj = NULL;
+    NvU32 owner = 0u;
+    if (arg && child->evaluateObject("MXDS", &outObj, &arg, 1) == kIOReturnSuccess) {
+        if (OSNumber *n = OSDynamicCast(OSNumber, outObj)) {
+            const NvU32 v = n->unsigned32BitValue();
+            if (v == 1u || v == 2u) owner = v;
+        }
+    }
+    OSSafeReleaseNULL(outObj);
+    OSSafeReleaseNULL(arg);
+    child->release();
+    return owner;
+}
+
+NV_STATUS NV_API_CALL nv_acpi_ddc_method(nv_state_t *nv, void *pEdidBuffer, NvU32 *pSize, NvBool bReadMultiBlock)
+{
+    TRC;
+    if (nv_xnu_mux_probe_level() == 0) return NV_ERR_NOT_SUPPORTED;
+    if (!nv || !pEdidBuffer || !pSize || *pSize < 128u) return NV_ERR_INVALID_ARGUMENT;
+    if (!nv_xnu_acpi_may_sleep()) return NV_ERR_NOT_SUPPORTED;
+    IOACPIPlatformDevice *gpuAcpi = nv_xnu_gpu_acpi(nv);
+    if (!gpuAcpi) return NV_ERR_GENERIC;
+    IOACPIPlatformDevice *child = nv_xnu_find_acpi_display_child(gpuAcpi, nv_xnu_cached_dod0, true);
+    if (!child) {
+        kprintf("NVRM-xnu: mux-probe _DDC child not found (dod0=0x%x)\n", (unsigned)nv_xnu_cached_dod0);
+        return NV_ERR_GENERIC;
+    }
+    NV_STATUS st = NV_ERR_GENERIC;
+    const NvU32 maxBlocks = bReadMultiBlock ? 4u : 1u;
+    for (NvU32 blocks = maxBlocks; blocks >= 1u; blocks--) {
+        OSObject *arg = OSNumber::withNumber(blocks, 32);
+        OSObject *outObj = NULL;
+        IOReturn r = arg ? child->evaluateObject("_DDC", &outObj, &arg, 1) : kIOReturnNoMemory;
+        if (r == kIOReturnSuccess) {
+            OSData *d = OSDynamicCast(OSData, outObj);
+            if (d && d->getLength() >= 128u && d->getLength() <= *pSize) {
+                const NvU32 len = d->getLength();
+                const NvU8 *bytes = (const NvU8 *)d->getBytesNoCopy();
+                memcpy(pEdidBuffer, bytes, len);
+                *pSize = len;
+                const NvU16 manf = (NvU16)(((NvU16)bytes[8] << 8) | bytes[9]);
+                const NvU16 prod = (NvU16)(((NvU16)bytes[11] << 8) | bytes[10]);
+                kprintf("NVRM-xnu: mux-probe _DDC(blocks=%u) -> %u B (manf=0x%04x prod=0x%04x)\n",
+                        blocks, len, (unsigned)manf, (unsigned)prod);
+                OSSafeReleaseNULL(outObj);
+                OSSafeReleaseNULL(arg);
+                st = NV_OK;
+                break;
+            }
+        }
+        OSSafeReleaseNULL(outObj);
+        OSSafeReleaseNULL(arg);
+    }
+    child->release();
+    if (st != NV_OK)
+        kprintf("NVRM-xnu: mux-probe _DDC failed (maxBlocks=%u, cap=%u)\n", maxBlocks, *pSize);
     return st;
 }
 

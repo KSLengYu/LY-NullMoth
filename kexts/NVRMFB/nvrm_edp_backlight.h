@@ -31,7 +31,7 @@ static inline EdpBacklightCaps edpBacklightCaps(unsigned char cap1, unsigned cha
 static inline unsigned edpBacklightLevel(unsigned percent, bool twoBytes)
 {
     if (percent > 100) percent = 100;
-    return twoBytes ? (percent * 0xFFFFu + 50) / 100 : (percent * 0xFFu + 50) / 100;
+    return twoBytes ? (percent * 0x0FFFu + 50) / 100 : (percent * 0xFFu + 50) / 100;
 }
 // DPCD write sequence to set a level: mode = DPCD control, backlight enabled, level. `mode` and `ctl` are the current register
 // contents (read first, so other bits are preserved). Returns the number of (addr, value) writes put in out[] (max 5).

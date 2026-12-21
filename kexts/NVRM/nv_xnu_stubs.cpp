@@ -81,6 +81,21 @@ __attribute__((weak)) NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *, NvU
     return NV_ERR_NOT_SUPPORTED;
 }
 
+__attribute__((weak)) NvU32 nv_xnu_mux_probe_level(void)
+{
+    return 0;
+}
+
+__attribute__((weak)) NvBool nv_xnu_mux_armed(void)
+{
+    return NV_FALSE;
+}
+
+__attribute__((weak)) NvU32 nv_xnu_acpi_edp_id(void)
+{
+    return 0;
+}
+
 __attribute__((weak)) NV_STATUS NV_API_CALL nv_acquire_fabric_mgmt_cap(int, int*)
 {
     NV_XNU_STUB_HIT("nv_acquire_fabric_mgmt_cap");

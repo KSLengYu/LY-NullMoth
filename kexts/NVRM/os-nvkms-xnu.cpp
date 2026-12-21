@@ -503,6 +503,16 @@ NvBool nvkms_xnu_backlight(NvBool set, NvU32 *percent)
     return ok;
 }
 
+NvBool nvkms_xnu_mux_op(NvU32 op, NvU32 targetState, NvU32 *outVal);
+NvBool nvkms_xnu_mux_control(NvU32 op, NvU32 targetState, NvU32 *outVal)
+{
+    if (!gKmsLock) return NV_FALSE;
+    IOLockLock(gKmsLock);
+    NvBool ok = kms_pm_wait_locked(true, 0) && nvkms_xnu_mux_op(op, targetState, outVal);
+    IOLockUnlock(gKmsLock);
+    return ok;
+}
+
 struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device) { return kms_open_common(NVKMS_CLIENT_KERNEL_SPACE, device, 0); }
 void nvkms_close_from_kapi(struct nvkms_per_open *popen) { kms_close_common(popen); }
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *popen, NvU32 cmd, void *params, const size_t size)

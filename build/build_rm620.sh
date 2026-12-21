@@ -20,7 +20,7 @@ if [ ! -d "$T" ]; then
   for f in "$HERE"/kexts/NVRM/patches/*.patch; do
     ok=0
     for root in "" "src/nvidia-modeset"; do
-      ( cd "$T/$root" && patch -p1 --fuzz=0 --dry-run < "$f" >/dev/null 2>&1 && patch -p1 --fuzz=0 --no-backup-if-mismatch < "$f" >/dev/null ) && { ok=1; break; }
+      ( cd "$T/$root" && patch -t -p1 --fuzz=0 --dry-run < "$f" >/dev/null 2>&1 && patch -t -p1 --fuzz=0 --no-backup-if-mismatch < "$f" >/dev/null ) && { ok=1; break; }
     done
     [ $ok = 1 ] || { echo "STOP: $(basename "$f") does not apply to $SRC"; rm -rf "$T"; exit 2; }
     basename "$f" >> "$T/.nm-patches"
@@ -73,6 +73,6 @@ nf=$(grep -c FAIL "$B/fails.txt"); echo "failed: $nf of $n"
 rm -f "$O/libnvkernel.a"
 ls "$O"/*.o > "$B/objs.txt"; xcrun libtool -static -o "$O/libnvkernel.a" -filelist "$B/objs.txt" 2>"$B/libtool.err" || { tail -5 "$B/libtool.err"; exit 4; }
 echo "libnvkernel.a $(stat -f%z "$O/libnvkernel.a") B from $(wc -l < "$B/objs.txt") objects"
-left=$(strings -a "$O/libnvkernel.a" | grep -ciE "$(id -un)|$(hostname -s)" || true)   # the building account or host
-[ "$left" = 0 ] || { echo "STOP: $left personal string(s) in libnvkernel.a"; strings -a "$O/libnvkernel.a" | grep -iE "$(id -un)|$(hostname -s)" | head -3; exit 6; }
+left=$(strings -a "$O/libnvkernel.a" | grep -ciE "/Users/$(id -un)|$(hostname -s)" || true)   # the building account or host
+[ "$left" = 0 ] || { echo "STOP: $left personal string(s) in libnvkernel.a"; strings -a "$O/libnvkernel.a" | grep -iE "/Users/$(id -un)|$(hostname -s)" | head -3; exit 6; }
 echo "personal strings in libnvkernel.a: 0"

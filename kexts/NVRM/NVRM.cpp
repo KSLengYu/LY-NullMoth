@@ -90,8 +90,80 @@ static bool nvrmMultiGpu(void)
     return on == 1;
 }
 #include "nv_rtd3_policy.h"
+#include "nvrm_mux_probe.h"
 extern "C" void nv_rtd3_arm(const struct nv_rtd3_ops *ops);
 extern "C" void nvrm_power_start(nv_state_t *nv);   // nvrm_power.cpp
+extern "C" NvU32 nv_xnu_mux_probe_level(void);      // os-xnu2.cpp
+extern "C" NvBool nv_xnu_mux_armed(void);             // os-xnu2.cpp
+extern "C" NvU32 nv_xnu_mux_owner_live(nv_state_t *nv); // os-xnu2.cpp
+extern "C" NvBool nvkms_xnu_mux_control(NvU32 op, NvU32 targetState, NvU32 *outVal); // os-nvkms-xnu.cpp
+extern "C" NV_STATUS nvrm_mux_probe_query(nv_state_t *nv, struct nvrm_mux_probe_info *out); // nvrm_mux_probe.c
+
+static nv_state_t *gNvrmMuxNv = nullptr;
+static struct nvrm_mux_probe_info gNvrmMuxLastInfo;
+static char gNvrmMuxLastCmd[32] = "none";
+static int gNvrmMuxLastOk = 0;
+
+static int nvrmMuxStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    NvU32 kmsState = 3;
+    if (gNvrmMuxNv && nv_xnu_mux_probe_level() > 0) {
+        (void)nvkms_xnu_mux_control(0u, 0u, &kmsState);
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "level=%u armed=%u hasMux=%u intMux=%u extMux=%u eDPMask=0x%x mxdm=0x%x mxid=0x%x mxds=0x%x lrst=0x%x kmsState=%u last=%s ok=%d",
+             (unsigned)nv_xnu_mux_probe_level(), (unsigned)(nv_xnu_mux_armed() ? 1 : 0),
+             gNvrmMuxLastInfo.bSystemHasMux, gNvrmMuxLastInfo.bInternalMuxSupported,
+             gNvrmMuxLastInfo.bExternalMuxSupported, gNvrmMuxLastInfo.embeddedDisplayPortMask,
+             gNvrmMuxLastInfo.mxdmVal, gNvrmMuxLastInfo.mxidVal,
+             gNvrmMuxLastInfo.mxdsVal, gNvrmMuxLastInfo.lrstVal,
+             (unsigned)kmsState, gNvrmMuxLastCmd, gNvrmMuxLastOk);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+static int nvrmMuxCtrlSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char cmd[32] = {};
+    int err = sysctl_handle_string(nullptr, cmd, sizeof(cmd), req);
+    if (err || !req->newptr) return err;
+    if (!gNvrmMuxNv) return ENODEV;
+    if (strcmp(cmd, "probe") == 0) {
+        if (nv_xnu_mux_probe_level() == 0) return EPERM;
+        NV_STATUS mst = nvrm_mux_probe_query(gNvrmMuxNv, &gNvrmMuxLastInfo);
+        snprintf(gNvrmMuxLastCmd, sizeof(gNvrmMuxLastCmd), "%s", cmd);
+        gNvrmMuxLastOk = (mst == NV_OK) ? 1 : 0;
+        return (mst == NV_OK) ? 0 : EIO;
+    }
+    if (!nv_xnu_mux_armed()) {
+        kprintf("NVRM-xnu: nvrm_mux_ctrl=%s refused (boot with nvrmmux=arm)\n", cmd);
+        return EPERM;
+    }
+    NvU32 op = 0, target = 0;
+    if      (strcmp(cmd, "pre_d") == 0)        { op = 1u; target = 2u; }
+    else if (strcmp(cmd, "switch_d") == 0)     { op = 2u; target = 2u; }
+    else if (strcmp(cmd, "post_d") == 0)       { op = 3u; target = 2u; }
+    else if (strcmp(cmd, "gsp_switch_d") == 0) { op = 5u; target = 2u; }
+    else if (strcmp(cmd, "pre_i") == 0)        { op = 1u; target = 1u; }
+    else if (strcmp(cmd, "switch_i") == 0)     { op = 2u; target = 1u; }
+    else if (strcmp(cmd, "post_i") == 0)       { op = 3u; target = 1u; }
+    else if (strcmp(cmd, "gsp_switch_i") == 0) { op = 5u; target = 1u; }
+    else if (strcmp(cmd, "dpy_shortpulse") == 0)   { op = 4u; target = 0u; }
+    else if (strcmp(cmd, "dpy_longpulse_on") == 0) { op = 6u; target = 1u; }
+    else if (strcmp(cmd, "dpy_longpulse_off") == 0) { op = 7u; target = 0u; }
+    else return EINVAL;
+    NvU32 outVal = 0;
+    NvBool ok = nvkms_xnu_mux_control(op, target, &outVal);
+    snprintf(gNvrmMuxLastCmd, sizeof(gNvrmMuxLastCmd), "%s", cmd);
+    gNvrmMuxLastOk = ok ? 1 : 0;
+    kprintf("NVRM-xnu: nvrm_mux_ctrl=%s (op=%u target=%u) -> %s\n", cmd, op, target, ok ? "OK" : "FAIL");
+    return ok ? 0 : EIO;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, nvrm_mux_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            nvrmMuxStateSysctl, "A", "Dynamic display MUX probe and runtime state");
+SYSCTL_PROC(_debug, OID_AUTO, nvrm_mux_ctrl, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            nvrmMuxCtrlSysctl, "A", "Dynamic display MUX control (probe | pre/switch/post/gsp_switch_{d,i} | dpy_shortpulse)");
 extern "C" void nvrm_power_stop(void);
 extern "C" void nvrm_power_suspend(void);
 extern "C" void nvrm_power_resume(void);
@@ -835,6 +907,8 @@ bool NVRM::startGPU(IOService *provider)
             sysctl_register_oid(&sysctl__debug_nvrm_isr_count); sysctl_register_oid(&sysctl__debug_nvrm_isr_handled);
             sysctl_register_oid(&sysctl__debug_nvrm_evt_posts); sysctl_register_oid(&sysctl__debug_nvrm_evt_waits);
             sysctl_register_oid(&sysctl__debug_nvrm_pm_waited);
+            sysctl_register_oid(&sysctl__debug_nvrm_mux_state);
+            sysctl_register_oid(&sysctl__debug_nvrm_mux_ctrl);
         }
     }
     UInt8 bus = fPCI->getBusNumber(), dev = fPCI->getDeviceNumber(), fn = fPCI->getFunctionNumber();
@@ -2105,6 +2179,23 @@ IOReturn NVRM::go(uint32_t pass)
             }
         }
         publishGpuProfile();
+        gNvrmMuxNv = &fNv;
+        if (nv_xnu_mux_probe_level() > 0) {
+            struct nvrm_mux_probe_info mp;
+            NV_STATUS mst = nvrm_mux_probe_query(&fNv, &mp);
+            gNvrmMuxLastInfo = mp;
+            gNvrmMuxLastOk = (mst == NV_OK) ? 1 : 0;
+            snprintf(gNvrmMuxLastCmd, sizeof(gNvrmMuxLastCmd), "boot_probe");
+            LOG("mux-probe: level=%u qst=0x%x bSystemHasMux=%u acpiValid=%u dodStatus=0x%x dodCount=%u dod0=0x%x muxTableLen=%u",
+                (unsigned)nv_xnu_mux_probe_level(), (unsigned)mst, mp.bSystemHasMux, mp.acpiValid,
+                mp.dodStatus, mp.dodCount, mp.dod0, mp.muxTableLen);
+            LOG("mux-probe: acpi[0] MXDM=0x%x(st=0x%x) MXID=0x%x(st=0x%x) MXDS=0x%x(st=0x%x) LRST=0x%x(st=0x%x)",
+                mp.mxdmVal, mp.mxdmStatus, mp.mxidVal, mp.mxidStatus,
+                mp.mxdsVal, mp.mxdsStatus, mp.lrstVal, mp.lrstStatus);
+            LOG("mux-probe: staticInfo(st=0x%x) bInternalMux=%u bExternalMux=%u eDPMask=0x%x internalActiveMask=0x%x numHeads=%u i2cPort=%u",
+                mp.staticInfoStatus, mp.bInternalMuxSupported, mp.bExternalMuxSupported,
+                mp.embeddedDisplayPortMask, mp.internalDispActiveMask, mp.numHeads, mp.i2cPort);
+        }
         if (nvkms_xnu_load()) nvrm_display_publish(this, fNv.gpu_id);
         nvrm_power_start(&fNv);   // boot-arg nvrmtgp=1: the notebook power budget while on mains power (nvrm_power.cpp)
     }
@@ -2381,6 +2472,12 @@ void NVRM::gpuResume()
     nvkms_xnu_resume(fNv.gpu_id, ok);
     nv_xnu_pm_open();   // also when lost: RM then answers the waiting calls with errors instead of leaving them blocked
     if (ok) nvrm_power_resume();
+    if (ok && nv_xnu_mux_armed() && nv_xnu_mux_owner_live(&fNv) == 1u) {
+        NvU32 outVal = 0;
+        const NvBool lpOk = nvkms_xnu_mux_control(7u, 0u, &outVal);
+        LOG("wake #%u: MUX owner is iGPU (MXDS=1) -> dpy_longpulse_off ok=%u out=0x%x",
+            fPmCycles, (unsigned)lpOk, (unsigned)outVal);
+    }
     setProperty("nvrm-pm", ok ? "running" : "lost (resume failed)");
     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     LOG("wake #%u: rm_power_management(RESUME) -> 0x%x, user channels restarted -> 0x%x, %llu ms - %s", fPmCycles,
@@ -2667,6 +2764,12 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     }
     if (fn && fn->isEqualTo("NVRMGpuReady"))         // NVRMFB: may the display engine be touched (not in system sleep)?
         return OSAddAtomic(0, &fGpuPm) == kGpuPmRunning ? kIOReturnSuccess : kIOReturnNotReady;
+    if (fn && fn->isEqualTo("NVRMMuxOwner")) {
+        NvU32 *owner = (NvU32 *)p1;
+        if (!owner) return kIOReturnBadArgument;
+        *owner = nv_xnu_mux_owner_live(&fNv);
+        return kIOReturnSuccess;
+    }
     if (fn && fn->isEqualTo("NVRMGpuPower"))         // sent down to the framebuffers; an older NVRMFB passes it back up
         return kIOReturnUnsupported;
     if (fn && fn->isEqualTo("NVRMBootScreenDone")) {
