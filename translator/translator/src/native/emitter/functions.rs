@@ -945,7 +945,13 @@ impl Emitter {
                     } else {
                         crate::native::cfg::structured_plan_construct_tree(&candidate)
                     };
-                    if construct_tree_plan.is_none() && !skip_source_cfg_construction {
+                    let allow_whole_cfg_dispatch = has_convergent_barrier
+                        || (candidate.len() <= 16
+                            && crate::native::cfg::loop_forest_is_empty(&candidate));
+                    if construct_tree_plan.is_none()
+                        && !skip_source_cfg_construction
+                        && allow_whole_cfg_dispatch
+                    {
                         match crate::native::cfg::renest_whole_cfg_dispatch(&candidate) {
                             Ok(plan) => construct_tree_plan = Some(plan),
                             Err(error) => {
