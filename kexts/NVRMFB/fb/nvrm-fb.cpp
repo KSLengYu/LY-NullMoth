@@ -926,6 +926,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static void hotplugKick();
     static void hotplugPollFire(thread_call_param_t, thread_call_param_t);
     static void hotplugFire(thread_call_param_t p0, thread_call_param_t);
+    static void nvfbUpdateActiveDisplaysLocked();
     static void flipWake(unsigned head);
     bool waitFlipDone(uint64_t limitUs);
     void flipFaultLog(const char *why);
@@ -953,7 +954,7 @@ public:
     // mode added only in setDetailedTimings never reached WindowServer (36 added, 0 shown). So the
     // display's native-raster modes at every refresh rate NVKMS validated are offered from the first query on.
     IOItemCount getDisplayModeCount() override {
-        if (fProxy) return 1;
+        if (fProxy || fDpyLost) return 1;
         if (!fNDT) {
             unsigned n = 0;
             if (fModeSet && fCurId != kModeId && fCurDT.pixelClock) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
@@ -964,7 +965,7 @@ public:
         return (listBootMode() ? 1 : 0) + fNDT; }
     IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override {
         unsigned k = 0;
-        if (fProxy) { allDisplayModes[0] = kModeId; return kIOReturnSuccess; }
+        if (fProxy || fDpyLost) { allDisplayModes[0] = kModeId; return kIOReturnSuccess; }
         if (listBootMode()) allDisplayModes[k++] = kModeId;
         for (unsigned i = 0; i < fNDT; i++) allDisplayModes[k++] = (IODisplayModeID)fDT[i].detailedTimingModeID;
         return kIOReturnSuccess; }
@@ -1934,6 +1935,19 @@ bool NVRMNVDAFramebuffer::kapiInit()
 static NVRMNVDAFramebuffer *gFB = nullptr;
 // Every started framebuffer, so hot-plug can find the one driving a display that went away and came back.
 static NVRMNVDAFramebuffer *gFBs[16];
+static int gNvFbActiveDisplays = 0;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_active_displays, CTLFLAG_RD | CTLFLAG_LOCKED, &gNvFbActiveDisplays, 0,
+           "count of connected non-lost NVRMFB displays");
+void NVRMNVDAFramebuffer::nvfbUpdateActiveDisplaysLocked()
+{
+    int cnt = 0;
+    for (unsigned f = 0; f < sizeof gFBs / sizeof gFBs[0]; f++) {
+        NVRMNVDAFramebuffer *fb = gFBs[f];
+        if (fb && !fb->fDpyLost && fb->fDisplay && fb->fOwnsHead && !OSAddAtomic(0, &fb->fStopping))
+            cnt++;
+    }
+    __atomic_store_n(&gNvFbActiveDisplays, cnt, __ATOMIC_RELEASE);
+}
 // Displays connected after boot. At boot every display NVKMS reports connected gets an index; the nubs past that count
 // had nothing to drive and their framebuffers did not start, so a monitor switched on or plugged in later stayed dark
 // until a restart (the event arrived and was only logged). Apple's drivers bring such a display up as a new
@@ -2336,6 +2350,12 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         fb->fDpyLost = true;
                         fb->fHeadSlept = false;
                         fb->fEdidSize = 0;
+                        fb->fModeSet = false;
+                        fb->fNDT = 0;
+                        fb->fBootInDT = false;
+                        fb->fCurId = kModeId;
+                        fb->fNewIdOnce = 0;
+                        fb->fHwVblWanted = false;
                         if (fb->fBacklight) fb->fBacklight->cancelMuxBlankTimer();
                         fb->clearDisplayAudioProperties();
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
@@ -2436,17 +2456,35 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             fb->fDpyLost = true;
             fb->fHeadSlept = false;
             fb->fEdidSize = 0;
+            fb->fModeSet = false;
+            fb->fNDT = 0;
+            fb->fBootInDT = false;
+            fb->fCurId = kModeId;
+            fb->fNewIdOnce = 0;
+            fb->fHwVblWanted = false;
             fb->clearDisplayAudioProperties();
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
     }
     for (unsigned i = 0; i < sizeof gFBs / sizeof gFBs[0]; ++i)
         if (gFBs[i] && !gFBs[i]->fDpyLost) gFBs[i]->publishDisplayAudioProperties();
+    nvfbUpdateActiveDisplaysLocked();
     if (sl) IORecursiveLockUnlock(sl);
     IOFree(dd, sizeof *dd);
     for (unsigned f = 0; f < nnotify; f++) {
-        notify[f]->notifyConnectionChanged(100);
-        notify[f]->release();
+        NVRMNVDAFramebuffer *fb = notify[f];
+        if (!OSAddAtomic(0, &fb->fStopping)) {
+            if (fb->fHwVblCb && fb->fKms && fb->fDev && fb->fKms->unregisterVblankIntrCallback) {
+                fb->fKms->unregisterVblankIntrCallback(fb->fDev, fb->fHead, fb->fHwVblCb);
+                fb->fHwVblCb = nullptr;
+            }
+            if (fb->rmGpuReady()) {
+                const bool offOk = fb->headOff();
+                FBLOG("hot-plug: head %u off on disconnect -> %s", fb->fHead, offOk ? "ok" : "FAILED");
+            }
+        }
+        fb->notifyConnectionChanged(100);
+        fb->release();
     }
     for (unsigned f = 0; f < nrelight; f++) {
         NVRMNVDAFramebuffer *fb = relight[f];
@@ -2467,7 +2505,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             }
         }
         bool ok = !OSAddAtomic(0, &fb->fStopping) && !fb->fHeadSlept && fb->reflip();
-        if (wasPrestartBind && ok) {
+        if (ok) {
             fb->fModeSet = true; fb->fHwVblTries = 0; fb->fModeSetTicks = 0; fb->fCurShownKnown = false;
             UInt32 hwvblArg = 1; PE_parse_boot_argn("nvhwvbl", &hwvblArg, sizeof hwvblArg);
             fb->fHwVblWanted = (hwvblArg != 0) && fb->fHwVblCall && fb->fKms && fb->fDev && fb->fKms->registerVblankIntrCallback && fb->fHead < 8;
@@ -3640,7 +3678,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
           (unsigned long long)(nvrmVramBudget(fBarLen) >> 20));
     if (fIndex == 0 && gFB != this) { retain(); gFB = this; }
     if (fIndex == 0 && !gHotplug) gHotplug = nvrmfbCall(hotplugFire, nullptr);
-    { static volatile SInt32 hpReg; if (OSCompareAndSwap(0, 1, &hpReg)) { sysctl_register_oid(&sysctl__debug_nvrmfb_hotplug); sysctl_register_oid(&sysctl__debug_nvrmfb_mux_blank); } }
+    { static volatile SInt32 hpReg; if (OSCompareAndSwap(0, 1, &hpReg)) { sysctl_register_oid(&sysctl__debug_nvrmfb_hotplug); sysctl_register_oid(&sysctl__debug_nvrmfb_mux_blank); sysctl_register_oid(&sysctl__debug_nvrmfb_active_displays); } }
     if (fIndex == 0 && gHotplug && !gHotplugPoll) {
         UInt32 sec = 0;
         if (PE_parse_boot_argn("nvfbhotplugpoll", &sec, sizeof sec) && nvrmHotplugPollValid(sec)) {
@@ -3690,7 +3728,8 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     if (!sl) { FBLOG("start lock alloc failed -- refusing to start"); return false; }
     parseBootArgs();
     IORecursiveLockLock(sl); bool kapiOk = kapiInit();
-    if (!kapiOk && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
+    if (kapiOk) nvfbUpdateActiveDisplaysLocked();
+    else if (fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
     IORecursiveLockUnlock(sl);
     if (!kapiOk) {
         if (fIndex < sizeof gFBs / sizeof gFBs[0] && gFBs[fIndex] == this) {
@@ -3794,7 +3833,7 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         IORecursiveLock *sl = startLock();
         if (sl) IORecursiveLockLock(sl);
         bool mine = gFBs[fIndex] == this;
-        if (mine) gFBs[fIndex] = nullptr;
+        if (mine) { gFBs[fIndex] = nullptr; nvfbUpdateActiveDisplaysLocked(); }
         if (sl) IORecursiveLockUnlock(sl);
         if (mine) release();
     }
@@ -3989,9 +4028,10 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
 {
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
     if (fProxy) return (mode == kModeId && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
-    if (!fDisplay || !fOwnsHead) {
+    if (!fDisplay || !fOwnsHead || fDpyLost) {
         if (depth != 0) return kIOReturnUnsupportedMode;
         fCurId = mode;
+        fModeSet = false;
         return kIOReturnSuccess;
     }
     NVRMBoundedGate modeGate(kModeChangeGateMs);   // held to the end of the call; the inner gates are recursive
@@ -4456,7 +4496,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
 IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize)
 {
     if (!description) return kIOReturnBadArgument;
-    if (fProxy) return kIOReturnUnsupportedMode;
+    if (fProxy || fDpyLost) return kIOReturnUnsupportedMode;
     IODetailedTimingInformationV2 *d = nullptr;
     if (descripSize == sizeof(IOFBDisplayModeDescription))
         d = &((IOFBDisplayModeDescription *)description)->timingInfo.detailedInfo.v2;
@@ -4811,6 +4851,11 @@ unsigned NVRMNVDAFramebuffer::addDerivedRateModes(unsigned n)
 IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
 {
     if (fProxy) return kIOReturnSuccess;
+    if (fDpyLost) {
+        fNDT = 0; fBootInDT = false; fNewIdOnce = 0; fCurId = kModeId;
+        removeProperty(kIOFBDetailedTimingsKey);
+        return kIOReturnSuccess;
+    }
     if (!array) {
         fNDT = 0; fBootInDT = false; fNewIdOnce = 0; removeProperty(kIOFBDetailedTimingsKey);
         if (fCurId != kModeId) FBLOG("setDetailedTimings(NULL) while 0x%x is on the head -- it stays until the next setDisplayMode", (unsigned)fCurId);
@@ -5503,7 +5548,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
                                f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
         f->flipResult = rc;
         // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
+        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fDpyLost || fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
     }
     if (functionName && functionName->isEqualTo(NVRM_FLIP_FN)) {
         struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
@@ -5512,7 +5557,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
                                f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
         f->flipResult = rc;
-        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
+        return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fDpyLost || fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
     }
     const char *name = functionName ? functionName->getCStringNoCopy() : "(null)";
     if (!isAlloc && !isFree)

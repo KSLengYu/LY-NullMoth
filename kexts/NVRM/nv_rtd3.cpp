@@ -106,7 +106,7 @@ extern "C" void nv_rtd3_arm(const struct nv_rtd3_ops *ops)
     nv_rtd3_init();
     if (!g_rtd3.enabled || !g_rtd3.have_resource || g_call) return;
     g_ops = *ops;
-    g_call = thread_call_allocate(nv_rtd3_poll, nullptr);
+    g_call = thread_call_allocate_with_options(nv_rtd3_poll, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!g_call) return;
     uint64_t dl; clock_interval_to_deadline(1000, kMillisecondScale, &dl);
     thread_call_enter_delayed(g_call, dl);

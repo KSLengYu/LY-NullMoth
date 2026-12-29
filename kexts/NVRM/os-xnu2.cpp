@@ -54,6 +54,24 @@ static const char *nv_xnu_fw_path(nv_firmware_type_t t, nv_firmware_chip_family_
 
 #define TRC do { static bool _t = false; if (!_t) { _t = true; kprintf("NVRM-xnu: >%s\n", __func__); } } while (0)
 static inline void nvx2_memset(void *d, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); }
+static inline void nvx2_zero(void *d, size_t n)
+{
+    uint8_t *p = (uint8_t *)d;
+    if (n >= 16) {
+        const size_t head = (-(uintptr_t)p) & 7u;
+        if (head) {
+            nvx2_memset(p, 0, head);
+            p += head;
+            n -= head;
+        }
+        size_t qwords = n >> 3;
+        if (qwords) {
+            __asm__ __volatile__("rep stosq" : "+D"(p), "+c"(qwords) : "a"(0ULL) : "memory");
+            n &= 7u;
+        }
+    }
+    if (n) nvx2_memset(p, 0, n);
+}
 static inline void nvx2_memcpy(void *d, const void *s, size_t n) { __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
 
 extern "C" {
@@ -269,8 +287,10 @@ static void nv_q_release(nv_xnu_alloc *a)
 }
 static void nv_q_free_snap(NvU64 *snap, NvU64 n) { if (snap) IOFree(snap, (vm_size_t)(n * 8)); }
 
+static bool nv_diag_on(void);
 static void nv_q_put(nv_xnu_alloc *a)
 {
+    if (!nv_diag_on()) { nv_q_release(a); return; }
     if (!nv_q_lock || !a->va) { if (a->va == NULL) OSIncrementAtomic64((volatile SInt64 *)&nv_q_nova); nv_q_release(a); return; }
     NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
     NvU64 phys0 = a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
@@ -1129,12 +1149,21 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
                                      NvBool zeroed, NvBool unencrypted, NvS32 node_id, NvU64 *pte_array, void **priv_data)
 {
     NvU64 bytes = (NvU64)page_count * PAGE_SIZE;
+    if (!contiguous && pageSize > PAGE_SIZE) {
+        return NV_ERR_NO_MEMORY;
+    }
     if (nv_xnu_chat()) kprintf("NVRM-xnu: >nv_alloc_pages count=%u page_size=0x%llx contig=%u cache=%u zeroed=%u (%llu KB)\n",
             page_count, pageSize, contiguous, cache_type, zeroed, bytes >> 10);
     IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared;
-    if (contiguous || pageSize > PAGE_SIZE) opts |= kIOMemoryPhysicallyContiguous;
-    if (cache_type == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
-    else if (cache_type == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
+    NvU32 eff_cache = cache_type;
+    if (contiguous) opts |= kIOMemoryPhysicallyContiguous;
+    // Large non-contiguous UC sysmem buffers (e.g. 69.5 MB FBSR_TYPE_DMA) are never used for MMIO ordering;
+    // WC is equally non-cacheable in L1/L2/L3 (coherent with non-snooped GPU DMA) while avoiding multi-second UC stalls.
+    if (!contiguous && cache_type == NV_MEMORY_UNCACHED && page_count >= 1024) {
+        eff_cache = NV_MEMORY_WRITECOMBINED;
+    }
+    if (eff_cache == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
+    else if (eff_cache == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
     uint64_t mask = (nv_xnu_dma_bits >= 64) ? 0xFFFFFFFFFFFFF000ULL : ((1ULL << nv_xnu_dma_bits) - 1) & ~0xFFFULL;
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, (mach_vm_size_t)bytes, mask);
     // the request's shape rides in the failure line: 1.14.5-1.14.7 reports logged hundreds of these (8100, 9800, 10240 KB)
@@ -1143,18 +1172,39 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
                        bytes >> 10, pageSize, (unsigned)contiguous, cache_type); return NV_ERR_NO_MEMORY; }
     if (md->prepare() != kIOReturnSuccess) { kprintf("NVRM-xnu:   prepare FAILED\n"); md->release(); return NV_ERR_NO_MEMORY; }
     void *va = md->getBytesNoCopy();
-    if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
+    if (zeroed && va) {
+        nvx2_zero(va, (size_t)bytes);
+        if (eff_cache == NV_MEMORY_WRITECOMBINED) __asm__ __volatile__("sfence" ::: "memory");
+    }
     NvU32 n = contiguous ? 1 : page_count;
-    for (NvU32 i = 0; i < n; i++) {
+    NvU32 filled = 0;
+    for (NvU64 off = 0; filled < n && off < bytes; ) {
         IOByteCount len = 0;
-        addr64_t phys = md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
-        if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
-        pte_array[i] = phys;
+        addr64_t phys = md->getPhysicalSegment((IOByteCount)off, &len, kIOMemoryMapperNone);
+        if (phys == 0 || len == 0) {
+            kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", filled);
+            md->complete(); md->release(); return NV_ERR_NO_MEMORY;
+        }
+        NvU64 chunk = (NvU64)len;
+        if (off + chunk > bytes) chunk = bytes - off;
+        if (contiguous) {
+            pte_array[0] = phys;
+            filled = 1;
+            break;
+        }
+        for (NvU64 k = 0; k + PAGE_SIZE <= chunk && filled < n; k += PAGE_SIZE) {
+            pte_array[filled++] = phys + k;
+        }
+        off += chunk;
+    }
+    if (filled != n) {
+        kprintf("NVRM-xnu:   getPhysicalSegment filled %u/%u pages\n", filled, n);
+        md->complete(); md->release(); return NV_ERR_NO_MEMORY;
     }
     nv_xnu_alloc *a = (nv_xnu_alloc *)kern_os_malloc(sizeof *a);
     if (!a) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
     nvx2_memset(a, 0, sizeof *a);
-    a->md = md; a->va = va; a->page_size = pageSize; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = cache_type;
+    a->md = md; a->va = va; a->page_size = pageSize; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = eff_cache;
     a->owner_pid = proc_selfpid();  // the client whose escape triggered this allocation; 0 for a kernel-thread (RM-internal) allocation
     a->ptes = (NvU64 *)kern_os_malloc((size_t)n * sizeof(NvU64));
     if (a->ptes) { for (NvU32 i = 0; i < n; i++) a->ptes[i] = pte_array[i]; a->nptes = n; }
@@ -1165,8 +1215,8 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     *priv_data = a;
     if (nv_xnu_live_n < 512) nv_xnu_live[nv_xnu_live_n++] = a;
     nv_watch_init(); nv_q_init(); OSIncrementAtomic64((volatile SInt64 *)&nv_watch_allocs); OSAddAtomic64((SInt64)bytes, (volatile SInt64 *)&nv_watch_bytes_seen);
-    if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, cache_type, contiguous);
-    else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, cache_type, contiguous);
+    if (contiguous) nv_watch_range("ALLOC", pte_array[0], bytes, pte_array[0], bytes, eff_cache, contiguous);
+    else for (NvU32 i = 0; i < n; i++) nv_watch_range("ALLOC", pte_array[i], PAGE_SIZE, pte_array[0], bytes, eff_cache, contiguous);
     if (nv_xnu_chat()) kprintf("NVRM-xnu:   pages ok va=0x%llx pte[0]=0x%llx\n", (unsigned long long)(uintptr_t)va, pte_array[0]);
     return NV_OK;
 }

@@ -589,7 +589,12 @@ static bool nvmtl_app_wants_dgpu(const char *me)
     if (!me || !*me) return false;
     FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
     if (!f) return false;
-    char line[256];
+    char exe[PATH_MAX];
+    uint32_t sz = sizeof exe;
+    bool have_exe = (_NSGetExecutablePath(exe, &sz) == 0);
+    char real[PATH_MAX];
+    const char *real_exe = (have_exe && realpath(exe, real)) ? real : NULL;
+    char line[PATH_MAX];
     bool match = false;
     while (fgets(line, sizeof line, f)) {
         char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
@@ -599,6 +604,32 @@ static bool nvmtl_app_wants_dgpu(const char *me)
         size_t len = strlen(s);
         while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
         if (!strcmp(s, "*") || !strcmp(s, me)) { match = true; break; }
+        while (len > 1 && s[len - 1] == '/') s[--len] = 0;
+        if (have_exe && len > 4 && strcasecmp(s + len - 4, ".app") == 0) {
+            if (s[0] == '/') {
+                if ((strncasecmp(exe, s, len) == 0 && exe[len] == '/') ||
+                    (real_exe && strncasecmp(real_exe, s, len) == 0 && real_exe[len] == '/')) {
+                    match = true;
+                    break;
+                }
+                char sreal[PATH_MAX];
+                if (real_exe && realpath(s, sreal)) {
+                    size_t rlen = strlen(sreal);
+                    if (strncasecmp(real_exe, sreal, rlen) == 0 && real_exe[rlen] == '/') {
+                        match = true;
+                        break;
+                    }
+                }
+            } else {
+                char needle[PATH_MAX];
+                int nw = snprintf(needle, sizeof needle, "/%s/", s);
+                if (nw > 0 && (size_t)nw < sizeof needle &&
+                    (strcasestr(exe, needle) != NULL || (real_exe && strcasestr(real_exe, needle) != NULL))) {
+                    match = true;
+                    break;
+                }
+            }
+        }
     }
     fclose(f);
     return match;
@@ -620,6 +651,12 @@ static bool nvmtl_main_binary_links_opengl(void)
         }
     }
     return false;
+}
+static bool nvmtl_process_uses_opengl(void)
+{
+    if (nvmtl_main_binary_links_opengl()) return true;
+    return dlopen("/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer", RTLD_NOLOAD) != NULL ||
+           dlopen("/System/Library/Frameworks/OpenGL.framework/Resources/GLEngine.bundle/GLEngine", RTLD_NOLOAD) != NULL;
 }
 static bool nvmtl_is_system_apple_binary(const char *me)
 {
@@ -666,6 +703,13 @@ static bool nvmtl_fb_query_displays(const char *fbClass, bool *out_any_fb, bool 
 }
 static bool nvmtl_nv_has_display(void)
 {
+    int active_dpy = -1;
+    size_t na = sizeof active_dpy;
+    if (sysctlbyname("debug.nvrmfb_active_displays", &active_dpy, &na, NULL, 0) == 0) {
+        if (active_dpy > 0) return true;
+        const char *me = getprogname();
+        if (me && strcmp(me, "WindowServer") != 0) return false;
+    }
     bool any_fb = false, any_conn = false, any_active = false;
     nvmtl_fb_query_displays("NVRMNVDAFramebuffer", &any_fb, &any_conn, &any_active);
     if (any_active) return true;
@@ -725,7 +769,7 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
     bool nv_headless = false;
     if (!nvmtl_hybrid_state(&nv_headless)) return true;
     const bool wants_dgpu = nvmtl_app_wants_dgpu(me);
-    const bool uses_gl = nvmtl_main_binary_links_opengl();
+    const bool uses_gl = nvmtl_process_uses_opengl();
     if (nvmtl_is_system_apple_binary(me) && !uses_gl) {
         if (wants_dgpu && nv_headless && !strcmp(me, "avconferenced") &&
             access("/Library/XeGfx/desktop/rtd3-on", F_OK) == 0 &&
@@ -734,10 +778,10 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
         }
         return wants_dgpu ? (vendor == 0x10de) : (vendor == 0x8086);
     }
-    if (!nv_headless)
-        return true;
     if (wants_dgpu)
         return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
+    if (!nv_headless && uses_gl)
+        return true;
     return vendor == 0x8086;
 }
 static bool nvmtl_prefer_dgpu_video(const char *me)
@@ -1119,6 +1163,8 @@ static io_connect_t nvmtl_hold_dgpu_awake_for_init(void)
     return conn;
 }
 
+static void nvmtl_ws_start_headless_reaper(NVMTLDevice *dev);
+
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
 + (void)load {
@@ -1331,6 +1377,7 @@ static id nvmtl_refuse_before_init(id obj)
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
+    nvmtl_ws_start_headless_reaper(self);
     return self;
 }
 
@@ -1909,6 +1956,15 @@ static void nvmtl_ic_expire_now(void)
     os_unfair_lock_unlock(&g_ic_lock);
     nvmtl_ic_destroy_all(gone, n);
 }
+static int nvmtl_ic_expire_all_now(void)
+{
+    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+    os_unfair_lock_lock(&g_ic_lock);
+    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 0, 1, gone, NVMTL_IC_SLOTS);
+    os_unfair_lock_unlock(&g_ic_lock);
+    nvmtl_ic_destroy_all(gone, n);
+    return n;
+}
 // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
 // Release with nvmtl_ic_put. 0 = ok.
 static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
@@ -2005,8 +2061,8 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
 // CoreAnimation / WindowServer re-wraps the same swapchain IOSurfaces every frame; pinning keeps the
 // backing's IOSurface retained (so its ID cannot be reused) and avoids per-frame RM import + VkImage
 // + IOSurfaceCopyValue rebuilds. Evicted backings are returned to the caller and released outside @synchronized(self).
-#define NVMTL_SURFPIN_CAP 64
-#define NVMTL_SURFPIN_SEEN_CAP 64
+#define NVMTL_SURFPIN_CAP 512
+#define NVMTL_SURFPIN_SEEN_CAP 512
 static NVMTLTexture *g_sp_tex[NVMTL_SURFPIN_CAP];
 static size_t g_sp_bytes[NVMTL_SURFPIN_CAP];
 static uint64_t g_sp_ts[NVMTL_SURFPIN_CAP];
@@ -2054,12 +2110,20 @@ static NSUInteger nvmtl_surfpin_max_slots(void) {
 }
 static size_t nvmtl_surfpin_max_bytes(void) {
     static size_t v; static dispatch_once_t o;
-    dispatch_once(&o, ^{ v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURFPIN_MB", 256) << 20); });
+    dispatch_once(&o, ^{
+        const char *me = getprogname();
+        const uint64_t defMb = (me && !strcmp(me, "WindowServer")) ? 1024 : 256;
+        v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURFPIN_MB", defMb) << 20);
+    });
     return v;
 }
 static uint64_t nvmtl_surfpin_idle_ns(void) {
     static uint64_t v; static dispatch_once_t o;
-    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURFPIN_IDLE_MS", 2000) * 1000000ull; });
+    dispatch_once(&o, ^{
+        const char *me = getprogname();
+        const uint64_t defMs = (me && !strcmp(me, "WindowServer")) ? 15000 : 2000;
+        v = nvmtl_ic_env_u64("NVMTL_SURFPIN_IDLE_MS", defMs) * 1000000ull;
+    });
     return v;
 }
 static void nvmtl_surfpin_remove_at(NSUInteger idx, NSMutableArray * __strong *evicted) {
@@ -2085,8 +2149,10 @@ static void nvmtl_surfpin_sweep(uint64_t now, NVMTLTexture *keep, NSMutableArray
         return;
     }
     const uint64_t idle = nvmtl_surfpin_idle_ns();
+    const BOOL shareOn = nvmtl_vk_surface_share_on() != 0;
     for (NSUInteger i = 0; i < g_sp_count; ) {
-        if (g_sp_tex[i] != keep && now >= g_sp_ts[i] && now - g_sp_ts[i] > idle)
+        if ((!shareOn && g_sp_tex[i] && g_sp_tex[i]->_vramOn) ||
+            (g_sp_tex[i] != keep && now >= g_sp_ts[i] && now - g_sp_ts[i] > idle))
             nvmtl_surfpin_remove_at(i, evicted);
         else
             i++;
@@ -2095,7 +2161,7 @@ static void nvmtl_surfpin_sweep(uint64_t now, NVMTLTexture *keep, NSMutableArray
 static void nvmtl_surfpin_touch(NVMTLTexture *t, NSMutableArray * __strong *evicted) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     nvmtl_surfpin_sweep(now, t, evicted);
-    if (!t || !t->_surf || !nvmtl_surfpin_on()) return;
+    if (!t || !t->_surf || !nvmtl_surfpin_on() || (t->_vramOn && !nvmtl_vk_surface_share_on())) return;
     for (NSUInteger i = 0; i < g_sp_count; i++) {
         if (g_sp_tex[i] == t) {
             const size_t b = g_sp_bytes[i];
@@ -2127,6 +2193,68 @@ static void nvmtl_surfpin_touch(NVMTLTexture *t, NSMutableArray * __strong *evic
 }
 
 static char nvmtl_surface_cache_key;
+static void nvmtl_ws_headless_reap_if_needed(NVMTLDevice *dev) {
+    const char *me = getprogname();
+    if (!me || strcmp(me, "WindowServer") != 0 || nvmtl_vk_vendor() != 0x10de) return;
+    static int s_drain_passes = 0;
+    if (nvmtl_vk_surface_share_on() != 0) {
+        s_drain_passes = 0;
+        return;
+    }
+    int rtd3 = 0; size_t sz = sizeof(rtd3);
+    if (sysctlbyname("debug.legionhybrid_rtd3_state", &rtd3, &sz, NULL, 0) == 0 && rtd3 != 0)
+        return;
+    if (s_drain_passes >= 2) return;
+    s_drain_passes++;
+    NSMutableArray *evicted = nil;
+    NSUInteger evictedPin = 0, evictedMap = 0;
+    @synchronized(dev) {
+        while (g_sp_count > 0) {
+            nvmtl_surfpin_remove_at(0, &evicted);
+            evictedPin++;
+        }
+        NSMapTable *cache = objc_getAssociatedObject(dev, &nvmtl_surface_cache_key);
+        if (cache) {
+            NSMutableArray *staleKeys = nil;
+            for (id k in cache) {
+                NVMTLTexture *tex = [cache objectForKey:k];
+                if (tex && tex->_vramOn) {
+                    if (!staleKeys) staleKeys = [NSMutableArray new];
+                    [staleKeys addObject:k];
+                }
+            }
+            for (id k in staleKeys) {
+                [cache removeObjectForKey:k];
+                evictedMap++;
+            }
+        }
+    }
+    evicted = nil;
+    const int nic = nvmtl_ic_expire_all_now();
+    nvmtl_vk_ws_headless_drain();
+    if (evictedPin || evictedMap || nic)
+        nvlog("ws headless reap (pass %d): evicted %lu pinned, %lu cache entries, %d ic leases",
+              s_drain_passes, (unsigned long)evictedPin, (unsigned long)evictedMap, nic);
+}
+static void nvmtl_ws_start_headless_reaper(NVMTLDevice *dev) {
+    const char *me = getprogname();
+    if (!me || strcmp(me, "WindowServer") != 0 || nvmtl_vk_vendor() != 0x10de) return;
+    static dispatch_once_t once;
+    static dispatch_source_t timer;
+    dispatch_once(&once, ^{
+        __weak NVMTLDevice *wdev = dev;
+        dispatch_queue_t q = dispatch_queue_create("nvmtl.ws-headless-reap", DISPATCH_QUEUE_SERIAL);
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        if (!timer) return;
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                  2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(timer, ^{
+            NVMTLDevice *strong = wdev;
+            if (strong) nvmtl_ws_headless_reap_if_needed(strong);
+        });
+        dispatch_resume(timer);
+    });
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     NSMutableArray *evicted = nil;
     id<MTLTexture> res;
@@ -2160,6 +2288,12 @@ static char nvmtl_surface_cache_key;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(ropt), @(fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
+    const BOOL shareOnNow = nvmtl_vk_surface_share_on() != 0;
+    if (backing && backing->_vramOn && !shareOnNow) {
+        nvmtl_surfpin_sweep(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nil, evicted);
+        [cache removeObjectForKey:key];
+        backing = nil;
+    }
     // Reuse both private and shared _vramOn backings while pinned or live.
     if (backing && (!backing->_vramOn || !wantStex || backing->_stex)) {
         nvmtl_surfpin_touch(backing, evicted);
@@ -3163,23 +3297,75 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           s->_sb[0], s->_sb[1], s->_sb[2], s->_sb[3], s->_sb[4], s->_sb[5]);
     return s; }
 
+typedef struct {
+    uint32_t min_filter, mag_filter, mip_filter;
+    uint32_t addr_s, addr_t, addr_r;
+    uint32_t compare_fn, border_color, max_aniso;
+    uint32_t norm_coords;
+    float lod_min, lod_max;
+} nvmtl_sampler_cache_key;
+
+#define NVMTL_SAMPLER_CACHE_CAP 128
+static nvmtl_sampler_cache_key g_samp_keys[NVMTL_SAMPLER_CACHE_CAP];
+static NVMTLSamplerState *g_samp_vals[NVMTL_SAMPLER_CACHE_CAP];
+static NSUInteger g_samp_count;
+static os_unfair_lock g_samp_lock = OS_UNFAIR_LOCK_INIT;
+
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
-    if (nvmtl_vk_init()) return nil;
+    if (nvmtl_vk_init() || !sd) return nil;
+    const NSUInteger bcol = NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0);
+    const BOOL canCache = (sd.label == nil);
+    nvmtl_sampler_cache_key skey;
+    if (canCache) {
+        memset(&skey, 0, sizeof skey);
+        skey.min_filter = (uint32_t)sd.minFilter;
+        skey.mag_filter = (uint32_t)sd.magFilter;
+        skey.mip_filter = (uint32_t)sd.mipFilter;
+        skey.addr_s = (uint32_t)sd.sAddressMode;
+        skey.addr_t = (uint32_t)sd.tAddressMode;
+        skey.addr_r = (uint32_t)sd.rAddressMode;
+        skey.compare_fn = (uint32_t)sd.compareFunction;
+        skey.border_color = (uint32_t)bcol;
+        skey.max_aniso = (uint32_t)sd.maxAnisotropy;
+        skey.norm_coords = sd.normalizedCoordinates ? 1u : 0u;
+        skey.lod_min = sd.lodMinClamp;
+        skey.lod_max = sd.lodMaxClamp;
+        os_unfair_lock_lock(&g_samp_lock);
+        for (NSUInteger i = 0; i < g_samp_count; i++) {
+            if (memcmp(&g_samp_keys[i], &skey, sizeof skey) == 0) {
+                NVMTLSamplerState *hit = g_samp_vals[i];
+                os_unfair_lock_unlock(&g_samp_lock);
+                return hit;
+            }
+        }
+        os_unfair_lock_unlock(&g_samp_lock);
+    }
     NVMTLSamplerState *s = [NVMTLSamplerState new];
     s->_label = [sd.label copy];
     if (!sd.normalizedCoordinates) {
-        NSArray *addresses=@[@"ClampToEdge",@"MirrorClampToEdge",@"Repeat",@"MirroredRepeat",@"ClampToZero",@"ClampToBorder"];
-        NSArray *compare=@[@"None",@"Less",@"Equal",@"LessEqual",@"Greater",@"NotEqual",@"GreaterEqual",@"Always"];
+        static NSArray *addresses;
+        static NSArray *compare;
+        static NSArray *mips;
+        static NSArray *borders;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            addresses = @[@"ClampToEdge",@"MirrorClampToEdge",@"Repeat",@"MirroredRepeat",@"ClampToZero",@"ClampToBorder"];
+            compare = @[@"None",@"Less",@"Equal",@"LessEqual",@"Greater",@"NotEqual",@"GreaterEqual",@"Always"];
+            mips = @[@"None",@"Nearest",@"Linear"];
+            borders = @[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"];
+        });
         if(sd.sAddressMode>=addresses.count || sd.tAddressMode>=addresses.count || sd.rAddressMode>=addresses.count || sd.compareFunction>=compare.count) return nil;
         s->_pixelState=@{@"min_filter":sd.minFilter==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
             @"mag_filter":sd.magFilter==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
-            @"mip_filter":(@[@"None",@"Nearest",@"Linear"])[MIN((NSUInteger)sd.mipFilter,2u)],
+            @"mip_filter":mips[MIN((NSUInteger)sd.mipFilter,2u)],
             @"address_mode_s":addresses[sd.sAddressMode],@"address_mode_t":addresses[sd.tAddressMode],@"address_mode_r":addresses[sd.rAddressMode],
             @"coordinates":@"Pixel",@"compare_function":compare[sd.compareFunction],@"max_anisotropy":@(sd.maxAnisotropy),
             @"lod_min_clamp":@(sd.lodMinClamp),@"lod_max_clamp":@(sd.lodMaxClamp),
-            @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN(NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0),2u)],
+            @"border_color":borders[MIN(bcol,2u)],
             @"reduction":@"WeightedAverage",@"lod_bias":@0};
+#if !NVMTL_RELEASE
         nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
+#endif
     }
     int linear = (sd.minFilter == MTLSamplerMinMagFilterLinear || sd.magFilter == MTLSamplerMinMagFilterLinear);
     int repeat = (sd.sAddressMode == MTLSamplerAddressModeRepeat);
@@ -3187,11 +3373,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (sd.normalizedCoordinates && !getenv("NVMTL_NO_SAMPLER_CONTRACT")) {
         if ((NSUInteger)sd.minFilter > 1 || (NSUInteger)sd.magFilter > 1 || (NSUInteger)sd.mipFilter > 2 ||
             (NSUInteger)sd.sAddressMode > 5 || (NSUInteger)sd.tAddressMode > 5 || (NSUInteger)sd.rAddressMode > 5 ||
-            (NSUInteger)sd.compareFunction > 7 || NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0) > 2 || sd.maxAnisotropy < 1 || sd.maxAnisotropy > 16) return nil;
+            (NSUInteger)sd.compareFunction > 7 || bcol > 2 || sd.maxAnisotropy < 1 || sd.maxAnisotropy > 16) return nil;
         nvmtl_sampler_desc request = { .min_filter = (uint32_t)sd.minFilter, .mag_filter = (uint32_t)sd.magFilter,
             .mip_filter = (uint32_t)sd.mipFilter, .address_s = (uint32_t)sd.sAddressMode, .address_t = (uint32_t)sd.tAddressMode,
             .address_r = (uint32_t)sd.rAddressMode, .compare_function = (uint32_t)sd.compareFunction,
-            .max_anisotropy = (uint32_t)sd.maxAnisotropy, .border_color = (uint32_t)NVMTL_SINCE(10.12, NSUInteger, sd.borderColor, 0),
+            .max_anisotropy = (uint32_t)sd.maxAnisotropy, .border_color = (uint32_t)bcol,
             .lod_min = sd.lodMinClamp, .lod_max = sd.lodMaxClamp };
         failed = nvmtl_vk_sampler_create_desc(&request, &s->_s);
     } else
@@ -3199,6 +3385,22 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     if (failed) { nvlog("newSamplerStateWithDescriptor: FAILED"); return nil; }
     nvlog("newSamplerStateWithDescriptor: -> %p (%s, %s)", (__bridge void *)s,
           linear ? "linear" : "nearest", repeat ? "repeat" : "clamp");
+    if (canCache) {
+        os_unfair_lock_lock(&g_samp_lock);
+        for (NSUInteger i = 0; i < g_samp_count; i++) {
+            if (memcmp(&g_samp_keys[i], &skey, sizeof skey) == 0) {
+                NVMTLSamplerState *hit = g_samp_vals[i];
+                os_unfair_lock_unlock(&g_samp_lock);
+                return hit;
+            }
+        }
+        if (g_samp_count < NVMTL_SAMPLER_CACHE_CAP) {
+            g_samp_keys[g_samp_count] = skey;
+            g_samp_vals[g_samp_count] = s;
+            g_samp_count++;
+        }
+        os_unfair_lock_unlock(&g_samp_lock);
+    }
     return s; }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {

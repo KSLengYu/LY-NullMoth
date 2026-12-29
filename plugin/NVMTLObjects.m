@@ -1616,11 +1616,23 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
 }
 // NVMTL_SURFIN_UPLOAD=cpu: always copy with the CPU / async staging (nvmtl_vk_image_write)
 // NVMTL_SURFIN_UPLOAD=host: always import the surface's pages (nvmtl_vk_image_write_host)
-// unset (auto): apps use async staging for <=4 MB 2D surfaces; WindowServer uses async staging for <=1 MB 2D surfaces; larger use host import
+// unset (auto): apps use async staging for <=4 MB 2D surfaces; WindowServer uses async staging for <=NVMTL_WS_ASYNC_SURFIN_MB (default 16 MB); larger use host import
 static int nvmtl_is_windowserver_obj(void) {
     static int ws = -1;
     if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
     return ws;
+}
+static size_t nvmtl_ws_async_surfin_cap(void) {
+    static size_t cap; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_WS_ASYNC_SURFIN_MB");
+        long mb = (e && *e) ? strtol(e, NULL, 10) : 16;
+        if (mb < 0) mb = 0;
+        if (mb > 64) mb = 64;
+        cap = (size_t)mb << 20;
+        nvlog("surface-in: WindowServer async staging cap %ld MiB (NVMTL_WS_ASYNC_SURFIN_MB=%s)", mb, e ?: "default");
+    });
+    return cap;
 }
 static int nvmtl_surfin_import(void) {
     static int mode = -1;
@@ -1725,7 +1737,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
     const int surfinMode = nvmtl_surfin_import();
-    const size_t asyncCap = nvmtl_is_windowserver_obj() ? (1u << 20) : (4u << 20);
+    const size_t asyncCap = nvmtl_is_windowserver_obj() ? nvmtl_ws_async_surfin_cap() : (4u << 20);
     const BOOL preferAsync = (surfinMode == 1) && nvmtl_vk_async_surface_upload_on()
         && r->_i.bw <= 1 && r->_i.bh <= 1 && (r->_i.layers ? r->_i.layers : 1) == 1
         && (size_t)r->_i.h * row <= asyncCap;
@@ -1783,7 +1795,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
     const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
-    if (r->_vramOn && (dirtied || !marked)) {
+    if (r->_vramOn && marked >= 0 && (dirtied || !marked)) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;
         r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, seed);
