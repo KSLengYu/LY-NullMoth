@@ -78,6 +78,37 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
 
 @class NVMTLBuffer;
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
+static BOOL nvmtl_standin_is_clean(NVMTLBuffer *b);
+static uint64_t nvmtl_page_hash64(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull;
+    uint64_t h2 = 0x94D049BB133111EBull;
+    uint64_t h3 = 0xFF51AFD7ED558CCDull;
+    while (n >= 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, b, 8); memcpy(&v1, b + 8, 8); memcpy(&v2, b + 16, 8); memcpy(&v3, b + 24, 8);
+        h0 = (h0 ^ v0) * 0xFF51AFD7ED558CCDull;
+        h1 = (h1 ^ v1) * 0xC4CEB9FE1A85EC53ull;
+        h2 = (h2 ^ v2) * 0x9E3779B97F4A7C15ull;
+        h3 = (h3 ^ v3) * 0xBF58476D1CE4E5B9ull;
+        b += 32; n -= 32;
+    }
+    uint64_t h = (h0 ^ (h1 << 1)) + (h2 ^ (h3 >> 1));
+    while (n >= 8) {
+        uint64_t v; memcpy(&v, b, 8);
+        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+        b += 8; n -= 8;
+    }
+    if (n) {
+        uint64_t v = 0; memcpy(&v, b, n);
+        h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+    }
+    h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27; h *= 0x94D049BB133111EBull;
+    h ^= h >> 31;
+    return h;
+}
 @class NVMTLCommandBuffer;
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 static void nvbt(const char *tag, int *count, int max) {
@@ -391,7 +422,7 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
 - (void)addObject:(__unsafe_unretained id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
+    for (unsigned k = 0; k < 32; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
     // Not one of the recent members: check the argument before it is hashed, outside the lock (see the guard above).
     os_unfair_lock_unlock(&_lk);
     if (!nvmtl_resset_arg_ok(p, __builtin_return_address(0))) return;
@@ -405,11 +436,11 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     id member = [_s member:o]; BOOL had = member != nil;
     if (!had) { [_s addObject:o]; member = o; }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
-    _mru[_mruNext++ & 7] = (__bridge const void *)member;
+    _mru[_mruNext++ & 31] = (__bridge const void *)member;
     os_unfair_lock_unlock(&_lk); if (!had) nvmtl_resref(o, 1); }
 - (void)removeObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk); id member = [_s member:o];
     if (member) [_s removeObject:member];
-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == (__bridge const void *)member) _mru[k] = NULL;
+    for (unsigned k = 0; k < 32; k++) if (_mru[k] == (__bridge const void *)member) _mru[k] = NULL;
     os_unfair_lock_unlock(&_lk); if (member) nvmtl_resref(member, -1); }
 // Clearing, copying and sealing never go through -allObjects. That array is autoreleased into the CALLER's pool, and
 // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
@@ -1102,6 +1133,45 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     return t; }
 - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a buffer - per-process attribution is not kept; nothing to set (said once)", pid); }
 - (instancetype)initStandinWithDevice:(id)device bytesNoCopy:(void *)bytes length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))deallocator {
+    static int is_ws = -1;
+    static int force_import = -1;
+    static NSUInteger standinCopyMax = 0;
+    if (is_ws < 0) {
+        is_ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+        const char *ie = getenv("NVMTL_STANDIN_IMPORT");
+        force_import = (ie && ie[0] == '1') ? 1 : 0;
+        const char *me = getenv("NVMTL_STANDIN_COPY_MAX");
+        standinCopyMax = (me && *me) ? (NSUInteger)strtoull(me, NULL, 0) : (4u * 1024u * 1024u);
+    }
+    if (is_ws && !force_import && bytes && length && length <= standinCopyMax) {
+        NVMTLBuffer *b = [NVMTLBuffer new];
+        if (b && nvmtl_vk_buffer_create(length, 1, &b->_b) == 0 && b->_b.map) {
+            memcpy(b->_b.map, bytes, length);
+            b->_storage = MTLStorageModeShared;
+            b->_ropt = MTLResourceStorageModeShared;
+            b->_hostDealloc = deallocator ? [deallocator copy] : nil;
+            b->_hostPtr = bytes;
+            b->_hostLen = length;
+            b->_pageHashLock = OS_UNFAIR_LOCK_INIT;
+            const size_t npages = (length + 4095u) >> 12;
+            uint64_t *hashes = npages ? (uint64_t *)malloc(npages * sizeof(uint64_t)) : NULL;
+            if (hashes) {
+                const uint8_t *src = (const uint8_t *)bytes;
+                for (size_t i = 0; i < npages; i++) {
+                    const size_t lo = i << 12;
+                    const size_t n = (length - lo) < 4096u ? (length - lo) : 4096u;
+                    hashes[i] = nvmtl_page_hash64(src + lo, n);
+                }
+                b->_pageHash = hashes;
+                b->_pageCount = npages;
+            }
+            { static int said; if (!said++)
+                nvlog("initStandin: WindowServer pooled copy (page-diff host-sync, <= %lu B, NVMTL_STANDIN_IMPORT=1 disables)",
+                      (unsigned long)standinCopyMax); }
+            return b;
+        }
+        if (b && b->_b.buf) nvmtl_vk_buffer_retire(&b->_b);
+    }
     id d = device ? device : (id)gNVMTLMainDevice;
     id buf = [d newBufferWithBytesNoCopy:bytes length:length options:MTLResourceStorageModeShared deallocator:deallocator];
     { static int said; if (!said++) nvlog("initStandin: %lu-byte client-storage stand-in -> %s (said once)", (unsigned long)length,
@@ -1141,17 +1211,46 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
+typedef struct { void *block; void *ptr; NSUInteger len; } nvmtl_host_dealloc_ctx;
+static void nvmtl_host_dealloc_trampoline(void *raw) {
+    nvmtl_host_dealloc_ctx *ctx = (nvmtl_host_dealloc_ctx *)raw;
+    if (!ctx) return;
+    void (^blk)(void *, NSUInteger) = (__bridge_transfer void (^)(void *, NSUInteger))ctx->block;
+    void *ptr = ctx->ptr; NSUInteger len = ctx->len;
+    free(ctx);
+    if (blk) blk(ptr, len);
+}
 - (void)dealloc {
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    free(_pageHash); _pageHash = NULL; _pageCount = 0;
+    void *const dptr = _hostPtr ?: _b.map;
+    const NSUInteger dlen = (NSUInteger)(_hostLen ?: _b.size);
+    void (^deallocBlock)(void *, NSUInteger) = _hostDealloc;
+    _hostDealloc = nil;
+    const BOOL bImp = _b.buf && _b.imported;
+    const BOOL sImp = _shadow.buf && _shadow.imported;
+    nvmtl_host_dealloc_ctx *dctx = NULL;
+    if (deallocBlock && (bImp || sImp)) {
+        dctx = (nvmtl_host_dealloc_ctx *)malloc(sizeof *dctx);
+        if (dctx) { dctx->block = (__bridge_retained void *)[deallocBlock copy]; dctx->ptr = dptr; dctx->len = dlen; }
+    }
+    if (dctx && sImp) {
+        nvmtl_vk_buffer_retire(&_b);
+        nvmtl_vk_buffer_destroy_with_cb(&_shadow, nvmtl_host_dealloc_trampoline, dctx);
+    } else if (dctx && bImp) {
+        nvmtl_vk_buffer_destroy_with_cb(&_b, nvmtl_host_dealloc_trampoline, dctx);
+        if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    } else {
+        nvmtl_vk_buffer_retire(&_b);
+        if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+        if (deallocBlock) deallocBlock(dptr, dlen);
+    }
     if (_swc) { nvmtl_swc_free((nvmtl_swc *)_swc); free(_swc); _swc = NULL; }
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
-                    [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+                    [h nvmtlReleaseSubAllocation:c]; } }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -1525,7 +1624,18 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
-    if (!t || !d || ![d respondsToSelector:@selector(swizzle)]) return;
+    if (!t || !d) return;
+    static uintptr_t swzOkCls;
+    static uintptr_t swzNoCls;
+    const uintptr_t c = (uintptr_t)object_getClass(d);
+    if (c == __atomic_load_n(&swzNoCls, __ATOMIC_RELAXED)) return;
+    if (c != __atomic_load_n(&swzOkCls, __ATOMIC_RELAXED)) {
+        if (![d respondsToSelector:@selector(swizzle)]) {
+            __atomic_store_n(&swzNoCls, c, __ATOMIC_RELAXED);
+            return;
+        }
+        __atomic_store_n(&swzOkCls, c, __ATOMIC_RELAXED);
+    }
     const MTLTextureSwizzleChannels sw = d.swizzle;
     if (sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha) return;
     t->_swz = sw; t->_hasSwz = YES;
@@ -4239,8 +4349,8 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_descVert ?: (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_descFrag ?: (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
     return YES;
 }
@@ -8986,10 +9096,48 @@ static void nvmtl_swc_sync_out(NVMTLBuffer *b)
     }
     os_unfair_lock_unlock(&gSwcLock);
 }
+static BOOL nvmtl_standin_is_clean(NVMTLBuffer *b)
+{
+    if (!b || !b->_hostPtr || !b->_hostLen || !b->_pageHash || !b->_pageCount) return NO;
+    const uint8_t *src = (const uint8_t *)b->_hostPtr;
+    const size_t len = b->_hostLen;
+    BOOL clean = YES;
+    os_unfair_lock_lock(&b->_pageHashLock);
+    for (size_t i = 0; i < b->_pageCount; i++) {
+        const size_t lo = i << 12;
+        if (lo >= len) break;
+        const size_t n = (len - lo) < 4096u ? (len - lo) : 4096u;
+        if (nvmtl_page_hash64(src + lo, n) != b->_pageHash[i]) { clean = NO; break; }
+    }
+    os_unfair_lock_unlock(&b->_pageHashLock);
+    return clean;
+}
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_in(b); return; }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+    if (b->_pageHash && b->_pageCount) {
+        const uint64_t t0 = nvmtl_perf_now();
+        const uint8_t *src = (const uint8_t *)b->_hostPtr;
+        uint8_t *dst = (uint8_t *)b->_b.map;
+        const size_t len = b->_hostLen;
+        size_t copied = 0;
+        os_unfair_lock_lock(&b->_pageHashLock);
+        for (size_t i = 0; i < b->_pageCount; i++) {
+            const size_t lo = i << 12;
+            if (lo >= len) break;
+            const size_t n = (len - lo) < 4096u ? (len - lo) : 4096u;
+            const uint64_t h = nvmtl_page_hash64(src + lo, n);
+            if (h != b->_pageHash[i]) {
+                memcpy(dst + lo, src + lo, n);
+                b->_pageHash[i] = h;
+                copied += n;
+            }
+        }
+        os_unfair_lock_unlock(&b->_pageHashLock);
+        if (copied) nvmtl_perf_note(NVP_SYNCIN, t0, copied);
+        return;
+    }
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
@@ -9006,5 +9154,17 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
+    if (b->_pageHash && b->_pageCount) {
+        const uint8_t *src = (const uint8_t *)b->_hostPtr;
+        const size_t len = b->_hostLen;
+        os_unfair_lock_lock(&b->_pageHashLock);
+        for (size_t i = 0; i < b->_pageCount; i++) {
+            const size_t lo = i << 12;
+            if (lo >= len) break;
+            const size_t n = (len - lo) < 4096u ? (len - lo) : 4096u;
+            b->_pageHash[i] = nvmtl_page_hash64(src + lo, n);
+        }
+        os_unfair_lock_unlock(&b->_pageHashLock);
+    }
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
 }

@@ -2284,24 +2284,40 @@ static uint32_t nvmtl_gl_uniform_index(id function)
 {
     NVMTLFunction *fn = [function isKindOfClass:[NVMTLFunction class]] ? function : nil;
     if (!fn) return UINT32_MAX;
+    if (__atomic_load_n(&fn->_glUniformDone, __ATOMIC_ACQUIRE)) return fn->_glUniformVal;
     NSNumber *inherited = objc_getAssociatedObject(fn, &kNVMTLGLUniformIndex);
-    if (inherited) return inherited.unsignedIntValue;
-    if (!fn->_air.length) return UINT32_MAX;
+    if (inherited) {
+        const uint32_t val = inherited.unsignedIntValue;
+        fn->_glUniformVal = val;
+        __atomic_store_n(&fn->_glUniformDone, 1, __ATOMIC_RELEASE);
+        return val;
+    }
+    if (!fn->_air.length) {
+        fn->_glUniformVal = UINT32_MAX;
+        __atomic_store_n(&fn->_glUniformDone, 1, __ATOMIC_RELEASE);
+        return UINT32_MAX;
+    }
     NSString *expected = [fn->_stage isEqualToString:@"vertex"] ? @"vs_uniform_buffer"
         : [fn->_stage isEqualToString:@"fragment"] ? @"fs_uniform_buffer" : nil;
-    if (!expected) return UINT32_MAX;
+    if (!expected || [fn->_air rangeOfString:expected options:NSLiteralSearch].location == NSNotFound) {
+        fn->_glUniformVal = UINT32_MAX;
+        __atomic_store_n(&fn->_glUniformDone, 1, __ATOMIC_RELEASE);
+        return UINT32_MAX;
+    }
     NSDictionary *names = nvmtl_air_names(fn);
     uint32_t found = UINT32_MAX;
     for (NSString *key in names[@"args"]) {
         if (![key hasPrefix:@"buffer:"] || ![names[@"args"][key] isEqual:expected]
             || ![names[@"access"][key] isEqual:@"read"]) continue;
         NSUInteger slot = [[key substringFromIndex:7] integerValue];
-        if (slot >= 32 || found != UINT32_MAX) return UINT32_MAX;
+        if (slot >= 32 || found != UINT32_MAX) { found = UINT32_MAX; break; }
         for (NSDictionary *binding in nvmtl_function_reflection(fn)[@"bindings"])
             if ([binding[@"kind"] isEqual:@"Buffer"] && [binding[@"metal_index"] unsignedIntegerValue] == slot
                 && [binding[@"address_space"] isEqual:@2] && [binding[@"access"] isEqual:@"ReadOnly"])
                 found = (uint32_t)slot;
     }
+    fn->_glUniformVal = found;
+    __atomic_store_n(&fn->_glUniformDone, 1, __ATOMIC_RELEASE);
     return found;
 }
 static void nvmtl_gl_uniform_inherit(id function, id source)
@@ -2309,8 +2325,18 @@ static void nvmtl_gl_uniform_inherit(id function, id source)
     // Sampler-specialized functions have SPIR-V but no AIR. Carry only the
     // already checked GL slot, without changing their reflection/linking path.
     uint32_t slot = nvmtl_gl_uniform_index(source);
-    if (function && slot < 32)
+    if (function && slot < 32) {
         objc_setAssociatedObject(function, &kNVMTLGLUniformIndex, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([function isKindOfClass:[NVMTLFunction class]]) {
+            NVMTLFunction *dst = (NVMTLFunction *)function;
+            dst->_glUniformVal = slot;
+            __atomic_store_n(&dst->_glUniformDone, 1, __ATOMIC_RELEASE);
+        }
+    } else if (function && [function isKindOfClass:[NVMTLFunction class]]) {
+        NVMTLFunction *dst = (NVMTLFunction *)function;
+        dst->_glUniformVal = UINT32_MAX;
+        __atomic_store_n(&dst->_glUniformDone, 1, __ATOMIC_RELEASE);
+    }
 }
 
 static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname);
@@ -3067,7 +3093,16 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    BOOL hasDyld = NO;
+    if (fn->_air.length && !dylibs.count) {
+        int8_t d = __atomic_load_n(&fn->_hasDyldLib, __ATOMIC_ACQUIRE);
+        if (!d) {
+            d = ([fn->_air rangeOfString:@"@air.dyld_lib_table" options:NSLiteralSearch].location != NSNotFound) ? 1 : -1;
+            __atomic_store_n(&fn->_hasDyldLib, d, __ATOMIC_RELEASE);
+        }
+        hasDyld = (d > 0);
+    }
+    if (fn->_air.length && (dylibs.count || hasDyld)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;

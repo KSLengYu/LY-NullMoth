@@ -233,7 +233,20 @@ static void nvmtl_alloc_failed(const char *what) {
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
-@interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
+#define NVMTL_SC_CAP 512
+typedef struct {
+    uint32_t sid, plane, w, h;
+    NSUInteger fmt, ropt;
+    uint8_t fbo, used;
+} nvmtl_sc_key;
+@interface NVMTLSurfCache : NSObject {
+@public
+    nvmtl_sc_key keys[NVMTL_SC_CAP];
+    __weak id vals[NVMTL_SC_CAP];
+}
+@end
+@implementation NVMTLSurfCache @end
+@interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> { @public NVMTLSurfCache *_surfCache; }
 @end
 #import "NVMTLObjects.h"
 #import "NVMTLLibraryLoad.h"
@@ -1662,8 +1675,21 @@ static NSData *nvmtl_varying_link(NVMTLFunction *vf, NVMTLFunction *ff) {
     return md;
 }
 static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
-    SEL s = sel_registerName("framebufferOnly");
-    return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+    if (!d) return NO;
+    static SEL s;
+    static dispatch_once_t once;
+    static uintptr_t okCls;
+    static uintptr_t noCls;
+    dispatch_once(&once, ^{ s = sel_registerName("framebufferOnly"); });
+    const uintptr_t c = (uintptr_t)object_getClass(d);
+    if (c == __atomic_load_n(&okCls, __ATOMIC_RELAXED)) return ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+    if (c == __atomic_load_n(&noCls, __ATOMIC_RELAXED)) return NO;
+    if ([d respondsToSelector:s]) {
+        __atomic_store_n(&okCls, c, __ATOMIC_RELAXED);
+        return ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+    }
+    __atomic_store_n(&noCls, c, __ATOMIC_RELAXED);
+    return NO;
 }
 // BGR10A2Unorm (VkFormat 58) cannot be a storage image on NVIDIA; a writable private texture of it is created as
 // R10G10B10A2 (VkFormat 64): same bits per channel, storage-capable. YES when the format was swapped. Without this a
@@ -2192,7 +2218,57 @@ static void nvmtl_surfpin_touch(NVMTLTexture *t, NSMutableArray * __strong *evic
         nvlog("surface pin: %lu backings held, %zu MB", (unsigned long)g_sp_count, g_sp_total_bytes >> 20);
 }
 
-static char nvmtl_surface_cache_key;
+static inline uint32_t nvmtl_sc_hash(const nvmtl_sc_key *k) {
+    uint64_t h = (uint64_t)k->sid * 0x9e3779b185ebca87ull;
+    h ^= ((uint64_t)k->plane << 32) ^ (uint64_t)k->w ^ ((uint64_t)k->h << 16);
+    h ^= (uint64_t)k->fmt * 0xc2b2ae3d27d4eb4full;
+    h ^= ((uint64_t)k->ropt << 1) | (uint64_t)k->fbo;
+    h ^= h >> 30;
+    return (uint32_t)h & (NVMTL_SC_CAP - 1);
+}
+static inline BOOL nvmtl_sc_eq(const nvmtl_sc_key *a, const nvmtl_sc_key *b) {
+    return a->sid == b->sid && a->plane == b->plane && a->w == b->w && a->h == b->h &&
+           a->fmt == b->fmt && a->ropt == b->ropt && a->fbo == b->fbo;
+}
+static NVMTLTexture *nvmtl_sc_get(NVMTLSurfCache *c, const nvmtl_sc_key *k, int *slotOut) {
+    const uint32_t h = nvmtl_sc_hash(k);
+    for (uint32_t p = 0; p < 32; p++) {
+        const uint32_t idx = (h + p) & (NVMTL_SC_CAP - 1);
+        const uint8_t u = c->keys[idx].used;
+        if (!u) break;
+        if (u == 2) continue;
+        NVMTLTexture *v = c->vals[idx];
+        if (!v) { c->keys[idx].used = 2; continue; }
+        if (nvmtl_sc_eq(&c->keys[idx], k)) {
+            if (slotOut) *slotOut = (int)idx;
+            return v;
+        }
+    }
+    if (slotOut) *slotOut = -1;
+    return nil;
+}
+static void nvmtl_sc_remove_slot(NVMTLSurfCache *c, int slot) {
+    if (slot >= 0 && slot < NVMTL_SC_CAP) {
+        c->keys[slot].used = 2;
+        c->vals[slot] = nil;
+    }
+}
+static void nvmtl_sc_put(NVMTLSurfCache *c, const nvmtl_sc_key *k, NVMTLTexture *val) {
+    const uint32_t h = nvmtl_sc_hash(k);
+    int firstFree = -1;
+    for (uint32_t p = 0; p < 32; p++) {
+        const uint32_t idx = (h + p) & (NVMTL_SC_CAP - 1);
+        const uint8_t u = c->keys[idx].used;
+        if (!u) { if (firstFree < 0) firstFree = (int)idx; break; }
+        if (u == 2) { if (firstFree < 0) firstFree = (int)idx; continue; }
+        if (!c->vals[idx]) { c->keys[idx].used = 2; if (firstFree < 0) firstFree = (int)idx; continue; }
+        if (nvmtl_sc_eq(&c->keys[idx], k)) { c->vals[idx] = val; return; }
+    }
+    const int dst = firstFree >= 0 ? firstFree : (int)h;
+    c->keys[dst] = *k;
+    c->keys[dst].used = 1;
+    c->vals[dst] = val;
+}
 static void nvmtl_ws_headless_reap_if_needed(NVMTLDevice *dev) {
     const char *me = getprogname();
     if (!me || strcmp(me, "WindowServer") != 0 || nvmtl_vk_vendor() != 0x10de) return;
@@ -2213,19 +2289,16 @@ static void nvmtl_ws_headless_reap_if_needed(NVMTLDevice *dev) {
             nvmtl_surfpin_remove_at(0, &evicted);
             evictedPin++;
         }
-        NSMapTable *cache = objc_getAssociatedObject(dev, &nvmtl_surface_cache_key);
+        NVMTLSurfCache *cache = dev->_surfCache;
         if (cache) {
-            NSMutableArray *staleKeys = nil;
-            for (id k in cache) {
-                NVMTLTexture *tex = [cache objectForKey:k];
-                if (tex && tex->_vramOn) {
-                    if (!staleKeys) staleKeys = [NSMutableArray new];
-                    [staleKeys addObject:k];
+            for (int i = 0; i < NVMTL_SC_CAP; i++) {
+                if (cache->keys[i].used != 1) continue;
+                NVMTLTexture *tex = cache->vals[i];
+                if (!tex) { cache->keys[i].used = 2; continue; }
+                if (tex->_vramOn) {
+                    nvmtl_sc_remove_slot(cache, i);
+                    evictedMap++;
                 }
-            }
-            for (id k in staleKeys) {
-                [cache removeObjectForKey:k];
-                evictedMap++;
             }
         }
     }
@@ -2259,15 +2332,14 @@ static void nvmtl_ws_start_headless_reaper(NVMTLDevice *dev) {
     NSMutableArray *evicted = nil;
     id<MTLTexture> res;
     @synchronized(self) {
-        NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
-        if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
-            objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        NVMTLSurfCache *cache = self->_surfCache;
+        if (!cache) { cache = [NVMTLSurfCache new]; self->_surfCache = cache; }
         res = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache evicted:&evicted];
     }
     evicted = nil;
     return res;
 }
-- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache evicted:(NSMutableArray * __strong *)evicted {
+- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NVMTLSurfCache *)cache evicted:(NSMutableArray * __strong *)evicted {
     if (nvmtl_vk_init()) return nil;
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
@@ -2286,12 +2358,23 @@ static void nvmtl_ws_start_headless_reaper(NVMTLDevice *dev) {
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(ropt), @(fbo)] : nil;
-    NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
+    nvmtl_sc_key sck = { 0 };
+    int scSlot = -1;
+    NVMTLTexture *backing = nil;
+    if (surf) {
+        sck.sid = (uint32_t)IOSurfaceGetID(surf);
+        sck.plane = (uint32_t)plane;
+        sck.w = (uint32_t)w;
+        sck.h = (uint32_t)h;
+        sck.fmt = d.pixelFormat;
+        sck.ropt = ropt;
+        sck.fbo = fbo ? 1 : 0;
+        backing = nvmtl_sc_get(cache, &sck, &scSlot);
+    }
     const BOOL shareOnNow = nvmtl_vk_surface_share_on() != 0;
     if (backing && backing->_vramOn && !shareOnNow) {
         nvmtl_surfpin_sweep(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nil, evicted);
-        [cache removeObjectForKey:key];
+        nvmtl_sc_remove_slot(cache, scSlot);
         backing = nil;
     }
     // Reuse both private and shared _vramOn backings while pinned or live.
@@ -2337,9 +2420,9 @@ static void nvmtl_ws_start_headless_reaper(NVMTLDevice *dev) {
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key) {
-        [cache setObject:t forKey:key];
-        if (surf && nvmtl_surfpin_seen_twice((uint32_t)IOSurfaceGetID(surf))) nvmtl_surfpin_touch(t, evicted);
+    if (surf) {
+        nvmtl_sc_put(cache, &sck, t);
+        if (nvmtl_surfpin_seen_twice(sck.sid)) nvmtl_surfpin_touch(t, evicted);
     }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
@@ -2917,6 +3000,8 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
     }
     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
+    ps->_descVert = (NVMTLFunction *)ps->_descriptor.vertexFunction;
+    ps->_descFrag = (NVMTLFunction *)ps->_descriptor.fragmentFunction;
     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;

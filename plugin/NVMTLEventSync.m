@@ -22,19 +22,70 @@
     BOOL waitFolded;
     BOOL aheadEmpty;
     BOOL claimed;
+    BOOL submitting;
+    BOOL hostCopyInflight;
     NSArray<NVMTLBuffer *> *copyInputs;
+    NSArray<NVMTLBuffer *> *hostWriteOutputs;
     BOOL copyInputsPrepared, hasHostCopies;
 }
 @end
 static _Atomic unsigned gsub_inflight;
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
+static pthread_mutex_t nvmtl_ahead_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t nvmtl_sub_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nvmtl_sub_wait_cv = PTHREAD_COND_INITIALIZER;
 static NSMutableArray *nvmtl_quarantined_parts;
+static BOOL nvmtl_commit_ahead_on(void);
+static BOOL nvmtl_gsub_ahead_on(void);
+static void nvmtl_ahead_kick(void);
+// Per-buffer host-copy tracking (caller holds @synchronized ([NVMTLCommandBuffer class])).
+static BOOL nvmtl_hostcopy_conflict(NVMTLSubmissionPart *part, NSSet *cleanSet, NSSet *checkedSet,
+                                    NVMTLBuffer * __strong *probeOut) {
+    if (probeOut) *probeOut = nil;
+    if (!part || !part->hasHostCopies) return NO;
+    for (NVMTLBuffer *buffer in part->copyInputs) {
+        if (!buffer->_hostPtr) continue;
+        if (buffer->_copyWriteInflight > 0) return YES;
+        if (buffer->_copyInflight == 0) continue;
+        if (part->hostWriteOutputs && [part->hostWriteOutputs containsObject:buffer]) return YES;
+        if (!buffer->_pageHash) return YES;
+        if (cleanSet && [cleanSet containsObject:buffer]) continue;
+        if (checkedSet && [checkedSet containsObject:buffer]) return YES;
+        if (probeOut) *probeOut = buffer;
+        return YES;
+    }
+    return NO;
+}
+static void nvmtl_hostcopy_acquire(NVMTLSubmissionPart *part) {
+    if (!part || part->hostCopyInflight || !part->hasHostCopies) return;
+    part->hostCopyInflight = YES;
+    for (NVMTLBuffer *buffer in part->copyInputs) {
+        if (buffer->_hostPtr) buffer->_copyInflight++;
+    }
+    for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+        if (buffer->_hostPtr) buffer->_copyWriteInflight++;
+    }
+}
+static BOOL nvmtl_hostcopy_release(NVMTLSubmissionPart *part) {
+    if (!part || !part->hostCopyInflight) return NO;
+    part->hostCopyInflight = NO;
+    for (NVMTLBuffer *buffer in part->copyInputs) {
+        if (buffer->_hostPtr && buffer->_copyInflight > 0) buffer->_copyInflight--;
+    }
+    for (NVMTLBuffer *buffer in part->hostWriteOutputs) {
+        if (buffer->_hostPtr && buffer->_copyWriteInflight > 0) buffer->_copyWriteInflight--;
+    }
+    return YES;
+}
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     nvmtl_inflight *const f = part->inflight;
     part->inflight = NULL;
     const int r = nvmtl_vk_submit_finish(f);
     atomic_fetch_sub(&gsub_inflight, 1);
-    if (r == 0) nvmtl_vk_inflight_free(f);
+    if (r == 0) {
+        nvmtl_vk_inflight_free(f);
+        if (!part->hostCopyInflight && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
+    }
     return r;
 }
 @interface NVMTLPendingSurfaceWrite : NSObject {
@@ -458,7 +509,8 @@ static int nvmtl_skip_empty_on(void) {
     // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
     @synchronized ([NVMTLCommandQueue class]) {
         if (!_queue->_callbackOrderQueue)
-            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
+            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         order = _queue->_callbackOrderQueue;
         target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     }
@@ -500,17 +552,24 @@ static int nvmtl_skip_empty_on(void) {
     // part this loop has already passed: that part's fence and its in-flight slot would never come back.
     @synchronized ([NVMTLCommandBuffer class]) { _partsRetiring = YES; }
     if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
+    BOOL releasedHostCopy = NO;
     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
         NVMTLSubmissionPart *p = _parts[i];
-        if (![p isKindOfClass:[NVMTLSubmissionPart class]] || !p->inflight) continue;
-        int result = nvmtl_gsub_finish(p);
-        if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
-        else _gpuTimingInvalid = YES;
-        if (result == -2) {
-            if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
-            [nvmtl_quarantined_parts addObject:p];
+        if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        if (p->inflight) {
+            int result = nvmtl_gsub_finish(p);
+            if (!result) [self nvmtlCollectDeviceTiming:&p->commands];
+            else _gpuTimingInvalid = YES;
+            if (result == -2) {
+                if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
+                [nvmtl_quarantined_parts addObject:p];
+            }
+        }
+        if (p->hostCopyInflight) {
+            @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_hostcopy_release(p)) releasedHostCopy = YES; }
         }
     }
+    if (releasedHostCopy && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
     if (!error && _presentations.count) {
         // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
         // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
@@ -642,6 +701,15 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     for (NVMTLBuffer *buffer in part->copyInputs) {
         if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
     }
+    if (part->hasHostCopies) {
+        NSMutableArray<NVMTLBuffer *> *houts = nil;
+        for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) {
+            if (!buffer->_hostPtr) continue;
+            if (!houts) houts = [NSMutableArray new];
+            [houts addObject:buffer];
+        }
+        part->hostWriteOutputs = houts;
+    }
     part->copyInputsPrepared = YES;
 }
 - (BOOL)nvmtlSubmitAhead {
@@ -678,7 +746,6 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
         if (!f) return NO;
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
-        [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         _nextSubmit++;
@@ -687,6 +754,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             part->aheadFailed = r;
             return NO;
         }
+        [self nvmtlMarkScheduled];
         part->inflight = f;
         nvmtl_evfold_promise_part(part);
         const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
@@ -697,26 +765,147 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     return YES;
 }
 static void nvmtl_ahead_kick(void);
-static void nvmtl_gsub_ahead_pass1(void);
-static void nvmtl_gsub_ahead_pass(void) {
+static void nvmtl_gsub_ahead_pass(BOOL onlyIfPumping) {
+    pthread_mutex_lock(&nvmtl_ahead_mutex);
     for (int round = 0; round < 64; round++) {
-        const unsigned long long before = atomic_load(&gEvFold);
-        nvmtl_gsub_ahead_pass1();
-        if (atomic_load(&gEvFold) == before) break;
-    }
-}
-static void nvmtl_gsub_ahead_pass1(void) {
-    NSMutableSet *queues = [NSMutableSet new];
-    for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
-        id q = cb->_queue;
-        if (!q || [queues containsObject:q]) continue;
-        [queues addObject:q];
-        for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {
-            NVMTLCommandBuffer *b = r->buffer;
-            if (!b) continue;
-            if (![b nvmtlSubmitAhead]) break;
+        const unsigned long long evBefore = atomic_load(&gEvFold);
+        NSMutableSet *blockedQueues = nil;
+        NSMutableSet *cleanSet = nil;
+        NSMutableSet *checkedSet = nil;
+        BOOL stopPass = NO;
+        for (;;) {
+            NVMTLCommandBuffer *subCb = nil;
+            NVMTLSubmissionPart *subPart = nil;
+            NVMTLBuffer *probeBuf = nil;
+            nvmtl_inflight *f = NULL;
+            @synchronized ([NVMTLCommandBuffer class]) {
+                if (onlyIfPumping && !nvmtl_pumping) { stopPass = YES; break; }
+                BOOL roundDone = NO;
+                for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+                    id q = cb->_queue;
+                    if (!q) continue;
+                    if (blockedQueues && [blockedQueues containsObject:q]) continue;
+                    BOOL headReady = YES;
+                    for (NVMTLQueueReservation *r in cb->_queue->_reservations) {
+                        NVMTLCommandBuffer *b = r->buffer;
+                        if (!b) continue;
+                        if (b == cb) break;
+                        if (!b->_committed || b->_commitMarking) { headReady = NO; break; }
+                    }
+                    if (!headReady) {
+                        if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                        [blockedQueues addObject:q];
+                        continue;
+                    }
+                    if (cb->_executionDone || cb->_partsRetiring || cb->_cbError) continue;
+                    if (!cb->_committed || cb->_commitMarking) {
+                        if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                        [blockedQueues addObject:q];
+                        continue;
+                    }
+                    if (cb->_nextSubmit < cb->_nextPart) cb->_nextSubmit = cb->_nextPart;
+                    while (cb->_nextSubmit < cb->_parts.count) {
+                        if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) { roundDone = YES; break; }
+                        NVMTLSubmissionPart *part = cb->_parts[cb->_nextSubmit];
+                        if (![part isKindOfClass:[NVMTLSubmissionPart class]]) break;
+                        if (part->claimed || __atomic_load_n(&part->submitting, __ATOMIC_RELAXED)) {
+                            if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                            [blockedQueues addObject:q];
+                            break;
+                        }
+                        if (part->waitEvent) {
+                            if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) {
+                                if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                                [blockedQueues addObject:q];
+                                break;
+                            }
+                            part->waitFolded = YES; cb->_nextSubmit++;
+                            nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
+                            continue;
+                        }
+                        if (!part->commands.cb) {
+                            if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                            [blockedQueues addObject:q];
+                            break;
+                        }
+                        if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+                            if (!nvmtl_evfold_on() || (cb->_nextSubmit + 1 >= cb->_parts.count && (part->signalEvent || part->signals.count))) {
+                                if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                                [blockedQueues addObject:q];
+                                break;
+                            }
+                            [cb nvmtlMarkScheduled];
+                            if (!cb->_legacyKernelStart) cb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+                            nvmtl_vk_cmd_abandon(&part->commands);
+                            part->aheadEmpty = YES; cb->_nextSubmit++;
+                            nvmtl_evfold_promise_part(part);
+                            nvmtl_evfold_census(&gEvFoldEmpty, "empty split parts retired by the ahead pass");
+                            continue;
+                        }
+                        nvmtl_prepare_submission_copies(part);
+                        if (part->hasHostCopies) {
+                            static int hold = -1;
+                            if (hold < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); hold = (e && *e && *e != '0') ? 0 : 1; }
+                            if (hold && nvmtl_hostcopy_conflict(part, cleanSet, checkedSet, &probeBuf)) {
+                                if (probeBuf) break;
+                                if (!blockedQueues) blockedQueues = [NSMutableSet new];
+                                [blockedQueues addObject:q];
+                                break;
+                            }
+                        }
+                        f = nvmtl_vk_inflight_new();
+                        if (!f) { roundDone = YES; break; }
+                        nvmtl_hostcopy_acquire(part);
+                        __atomic_store_n(&part->submitting, YES, __ATOMIC_RELEASE);
+                        subCb = cb;
+                        subPart = part;
+                        break;
+                    }
+                    if (subPart || probeBuf || roundDone) break;
+                }
+            }
+            if (probeBuf) {
+                if (!checkedSet) checkedSet = [NSMutableSet new];
+                [checkedSet addObject:probeBuf];
+                if (nvmtl_standin_is_clean(probeBuf)) {
+                    if (!cleanSet) cleanSet = [NSMutableSet new];
+                    [cleanSet addObject:probeBuf];
+                }
+                continue;
+            }
+            if (!subPart) break;
+            for (NVMTLBuffer *buffer in subPart->copyInputs) {
+                if (!cleanSet || ![cleanSet containsObject:buffer]) nvmtl_buffer_sync_in(buffer);
+            }
+            if (cleanSet) [cleanSet removeAllObjects];
+            if (checkedSet) [checkedSet removeAllObjects];
+            if (!subCb->_legacyKernelStart) subCb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            const int r = nvmtl_vk_submit_begin(&subPart->commands, f);
+            @synchronized ([NVMTLCommandBuffer class]) {
+                subCb->_nextSubmit++;
+                if (r) {
+                    nvmtl_hostcopy_release(subPart);
+                    nvmtl_vk_inflight_free(f);
+                    subPart->aheadFailed = r;
+                } else {
+                    subPart->inflight = f;
+                    nvmtl_evfold_promise_part(subPart);
+                    const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
+                    if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
+                    atomic_fetch_add(&gsub_ahead, 1);
+                }
+            }
+            if (!r) [subCb nvmtlMarkScheduled];
+            pthread_mutex_lock(&nvmtl_sub_wait_mu);
+            __atomic_store_n(&subPart->submitting, NO, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&nvmtl_sub_wait_cv);
+            pthread_mutex_unlock(&nvmtl_sub_wait_mu);
+            if (!r) nvmtl_gsub_census();
+            else { stopPass = YES; break; }
         }
+        if (stopPass || atomic_load(&gEvFold) == evBefore) break;
     }
+    pthread_mutex_unlock(&nvmtl_ahead_mutex);
 }
 - (BOOL)nvmtlAdvancePart {
     if (_executionDone) return NO;
@@ -724,7 +913,22 @@ static void nvmtl_gsub_ahead_pass1(void) {
     if (_nextPart >= _parts.count) { [self nvmtlFinishExecution:nil]; return YES; }
     NVMTLSubmissionPart *part = _parts[_nextPart];
     BOOL ahead;   // claimed under the class lock: the commit-time pass stops at a claimed part
-    @synchronized ([NVMTLCommandBuffer class]) { ahead = part->inflight || part->aheadFailed; part->claimed = YES; }
+    for (;;) {
+        BOOL waitSub = NO;
+        @synchronized ([NVMTLCommandBuffer class]) {
+            if (__atomic_load_n(&part->submitting, __ATOMIC_ACQUIRE)) {
+                waitSub = YES;
+            } else {
+                ahead = part->inflight || part->aheadFailed;
+                part->claimed = YES;
+            }
+        }
+        if (!waitSub) break;
+        pthread_mutex_lock(&nvmtl_sub_wait_mu);
+        while (__atomic_load_n(&part->submitting, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&nvmtl_sub_wait_cv, &nvmtl_sub_wait_mu);
+        pthread_mutex_unlock(&nvmtl_sub_wait_mu);
+    }
     if (part->waitEvent && !ahead && !part->waitFolded) {
         if (![part->waitEvent respondsToSelector:@selector(signaledValue)]) {
             [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
@@ -742,28 +946,37 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
     }
     if (part->commands.cb || ahead) {
-        [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         int result;
-        if (part->inflight) result = nvmtl_gsub_finish(part);
-        else if (part->aheadFailed) result = part->aheadFailed;
-        else {
+        if (part->inflight) {
+            [self nvmtlMarkScheduled];
+            result = nvmtl_gsub_finish(part);
+        } else if (part->aheadFailed) {
+            [self nvmtlMarkScheduled];
+            result = part->aheadFailed;
+        } else {
             nvmtl_prepare_submission_copies(part);
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
             // A worker-owned part is an ordering barrier until QueueSubmit has
             // accepted it. Publish that progress before waiting on its fence so
             // the ahead lane can issue later parts in the same queue.
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
-            if (!f) result = nvmtl_vk_submit_wait(&part->commands);
-            else {
+            if (!f) {
+                result = nvmtl_vk_submit_wait(&part->commands);
+                [self nvmtlMarkScheduled];
+            } else {
                 result = nvmtl_vk_submit_begin(&part->commands, f);
                 if (!result) {
+                    [self nvmtlMarkScheduled];
                     @synchronized ([NVMTLCommandBuffer class]) {
+                        nvmtl_hostcopy_acquire(part);
                         if (_nextSubmit <= _nextPart) _nextSubmit = _nextPart + 1;
                         nvmtl_evfold_promise_part(part);
                     }
                     if (nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
                     result = nvmtl_vk_submit_finish(f);
+                } else {
+                    [self nvmtlMarkScheduled];
                 }
                 // Retain uncertain submission state on an error, as the ahead
                 // path does; the owning part enters quarantine on device loss.
@@ -784,6 +997,11 @@ static void nvmtl_gsub_ahead_pass1(void) {
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
+        BOOL releasedHostCopy = NO;
+        if (part->hostCopyInflight) {
+            @synchronized ([NVMTLCommandBuffer class]) { releasedHostCopy = nvmtl_hostcopy_release(part); }
+        }
+        if (releasedHostCopy && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
         if (!published) {
             // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).
             if (result == -3) {
@@ -885,7 +1103,7 @@ static void nvmtl_ahead_kick(void) {
     dispatch_async(ahead, ^{
         do {
             atomic_store(&nvmtl_ahead_state, 1);
-            @autoreleasepool { @synchronized ([NVMTLCommandBuffer class]) { if (nvmtl_pumping) nvmtl_gsub_ahead_pass(); } }
+            @autoreleasepool { nvmtl_gsub_ahead_pass(YES); }
             int running = 1;
             if (atomic_compare_exchange_strong(&nvmtl_ahead_state, &running, 0)) break;
         } while (1);
@@ -894,7 +1112,10 @@ static void nvmtl_ahead_kick(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    if (async) dispatch_once(&once, ^{
+        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        worker = dispatch_queue_create("nvmtl.execution", qa);
+    });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;
@@ -905,12 +1126,16 @@ static void nvmtl_pump_buffers(void) {
             return;
         }
         nvmtl_pumping = YES;
+        if (nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
         dispatch_async(worker, ^{
             for (;;) { @autoreleasepool {
                 nvmtl_vk_clock_refresh();
+                if (nvmtl_gsub_ahead_on()) {
+                    if (nvmtl_commit_ahead_on()) nvmtl_ahead_kick();
+                    else nvmtl_gsub_ahead_pass(NO);
+                }
                 NSArray *batch; uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
-                    if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
                 }
                 BOOL progress = NO;

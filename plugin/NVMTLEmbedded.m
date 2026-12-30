@@ -164,32 +164,48 @@ static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st, id<MTLDev
     if (bad) return nil;
     return [device newSamplerStateWithDescriptor:d];
 }
-static const void *NVMTL_SSAMP_KEY = &NVMTL_SSAMP_KEY;
 static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
 {
-    NSArray *cached = objc_getAssociatedObject(fn, NVMTL_SSAMP_KEY);
-    if (cached) return cached;
+    if (__atomic_load_n(&fn->_staticSamplersDone, __ATOMIC_ACQUIRE)) return fn->_staticSamplers;
     NSMutableArray *out = [NSMutableArray new];
     @synchronized (fn) {
-        cached = objc_getAssociatedObject(fn, NVMTL_SSAMP_KEY);
-        if (cached) return cached;
+        if (__atomic_load_n(&fn->_staticSamplersDone, __ATOMIC_ACQUIRE)) return fn->_staticSamplers;
         char e[512] = { 0 };
         NSData *d = (fn->_air && fn->_stage.length && nvmtl_xlate_ready() && xlate_refl)
                   ? nvmtl_reflect_air_cached(fn, fn->_air, fn->_stage, e, sizeof e) : nil;
         NSDictionary *refl = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
         NSArray *all = [refl isKindOfClass:[NSDictionary class]] ? refl[@"bindings"] : nil;
+        uint32_t smask = 0; uint8_t sc = 0;
         for (NSDictionary *b in [all isKindOfClass:[NSArray class]] ? all : @[]) {
             if (![b isKindOfClass:[NSDictionary class]] || ![b[@"kind"] isEqual:@"StaticSampler"]) continue;
             NSNumber *slot = b[@"metal_index"]; NSDictionary *st = b[@"static_sampler"];
             if (![slot isKindOfClass:[NSNumber class]] || ![st isKindOfClass:[NSDictionary class]]) continue;
             id<MTLSamplerState> s = nvmtl_static_sampler_from(st, [fn device]);
-            if (s) [out addObject:@[slot, s]];
+            if (s) {
+                [out addObject:@[slot, s]];
+                const uint32_t si = slot.unsignedIntValue;
+                if (sc < 8 && si < 32) {
+                    fn->_staticSampSlots[sc] = (uint8_t)si;
+                    fn->_staticSampHandles[sc] = &((NVMTLSamplerState *)s)->_s;
+                    smask |= 1u << si;
+                    sc++;
+                } else {
+                    sc = 255;
+                }
+            }
             else nvlog("static sampler: %s slot %@ NOT created - it keeps the dummy sampler", fn->_fname.UTF8String, slot);
         }
-        if (out.count) nvlog("static sampler: %s binds %lu constexpr sampler(s) with their own state", fn->_fname.UTF8String, (unsigned long)out.count);
-        objc_setAssociatedObject(fn, NVMTL_SSAMP_KEY, out, OBJC_ASSOCIATION_RETAIN);
+        if (out.count) {
+            nvlog("static sampler: %s binds %lu constexpr sampler(s) with their own state", fn->_fname.UTF8String, (unsigned long)out.count);
+            __atomic_store_n(&fn->_hasStaticOrEmbedded, 1, __ATOMIC_RELAXED);
+        }
+        fn->_staticSampMask = smask;
+        fn->_staticSampCount = sc;
+        NSArray *cached = [out copy];
+        fn->_staticSamplers = cached;
+        __atomic_store_n(&fn->_staticSamplersDone, 1, __ATOMIC_RELEASE);
+        return cached;
     }
-    return out;
 }
 static int nvmtl_static_samplers_on(void)
 {
@@ -211,7 +227,6 @@ static int nvmtl_static_samplers_on(void)
 @end
 @implementation NVMTLEmbeddedPlan
 @end
-static char nvmtl_embedded_plan_key;
 static BOOL nvmtl_spirv_declared(NSData *spv, uint64_t decl[2][8])
 {
     memset(decl, 0, 2 * 8 * sizeof(uint64_t));
@@ -234,11 +249,9 @@ static BOOL nvmtl_spirv_declared(NSData *spv, uint64_t decl[2][8])
     free(set); free(bind); return YES;
 }
 static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
-    NSArray *cached = objc_getAssociatedObject(fn, &nvmtl_embedded_plan_key);
-    if (cached) return cached;
+    if (__atomic_load_n(&fn->_embeddedPlansDone, __ATOMIC_ACQUIRE)) return fn->_embeddedPlans;
     @synchronized(fn) {
-        cached = objc_getAssociatedObject(fn, &nvmtl_embedded_plan_key);
-        if (cached) return cached;
+        if (__atomic_load_n(&fn->_embeddedPlansDone, __ATOMIC_ACQUIRE)) return fn->_embeddedPlans;
         NSMutableArray *plans = [NSMutableArray new];
         uint64_t decl[2][8]; const BOOL haveDecl = nvmtl_spirv_declared(fn->_spirv, decl); unsigned heapRouted = 0;
         for (NSDictionary *entry in nvmtl_embedded_bindings(fn)) {
@@ -263,8 +276,13 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
         { static _Atomic unsigned said; if (heapRouted && atomic_fetch_add(&said, 1) < 8)
             nvlog("tier2: %s reads %u argument-buffer texture(s) through the bindless heap; %lu field(s) still bound per draw",
                   fn->_fname.UTF8String, heapRouted, (unsigned long)plans.count); }
-        cached = [plans copy];
-        objc_setAssociatedObject(fn, &nvmtl_embedded_plan_key, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSArray *cached = [plans copy];
+        if (cached.count) {
+            __atomic_store_n(&fn->_hasStaticOrEmbedded, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&fn->_hasEmbeddedPlans, 1, __ATOMIC_RELAXED);
+        }
+        fn->_embeddedPlans = cached;
+        __atomic_store_n(&fn->_embeddedPlansDone, 1, __ATOMIC_RELEASE);
         return cached;
     }
 }
@@ -284,6 +302,20 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
 void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
+    if (__atomic_load_n(&fn->_staticSamplersDone, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&fn->_embeddedPlansDone, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&fn->_hasEmbeddedPlans, __ATOMIC_RELAXED)) {
+        const int ssOn = nvmtl_static_samplers_on();
+        const uint8_t sc = ssOn ? fn->_staticSampCount : 0;
+        if (sc <= 8) {
+            const int hit = nvmtl_vk_bind_static_samplers(&cb->_c, set, ssOn ? fn->_staticSampMask : 0u,
+                                                          fn->_staticSampSlots, fn->_staticSampHandles,
+                                                          sc, (__bridge const void *)fn);
+            if (hit == 0 && sc > 0 && fn->_staticSamplers)
+                nvmtl_retain_resource(cb, fn->_staticSamplers);
+            return;
+        }
+    }
     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
